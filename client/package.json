@@ -10,8 +10,8 @@
     "build": "nuxt build",
     "start": "nuxt start",
     "generate": "nuxt generate",
-    "test": "npm run compile-tailwind && cypress run --component --browser chrome",
-    "test-visually": "npm run compile-tailwind && cypress open --component --browser chrome",
+    "test": "npm run compile-tailwind && cypress run --component",
+    "test-visually": "npm run compile-tailwind && cypress open --component",
     "compile-tailwind": "npx @tailwindcss/cli -i ./assets/tailwind.css -o ./cypress/support/tailwind.compiled.css"
   },
   "author": "advplyr",
