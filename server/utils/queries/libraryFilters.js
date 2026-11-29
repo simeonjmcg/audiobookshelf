@@ -263,7 +263,9 @@ module.exports = {
       if (!user.canAccessExplicitContent) {
         attrQuery += ` AND b.explicit = ${booleanLiteral(false, Database.sequelize)}`
       }
-      if (!user.permissions?.accessAllTags && user.permissions?.itemTagsSelected?.length) {
+      if (!user.permissions?.accessAllTags && !user.permissions?.selectedTagsNotAccessible && !user.permissions?.itemTagsSelected?.length) {
+        attrQuery += ' AND 0'
+      } else if (!user.permissions?.accessAllTags && user.permissions?.itemTagsSelected?.length) {
         if (user.permissions.selectedTagsNotAccessible) {
           attrQuery += ` AND ${jsonArrayContainsAny('b.tags', 'userTagsSelected', Database.sequelize)} = 0`
         } else {
