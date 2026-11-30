@@ -278,7 +278,17 @@ module.exports.downloadPodcastEpisode = (podcastEpisodeDownload) => {
       }
     }
 
-    ffmpeg.addOutput(podcastEpisodeDownload.targetPath)
+    const StorageManager = require('../storage/StorageManager')
+    const isOutputGcs = StorageManager.isGcsPath(podcastEpisodeDownload.targetPath)
+    let localOutputPath = podcastEpisodeDownload.targetPath
+    if (isOutputGcs) {
+      const os = require('os')
+      const tmpDir = global.MetadataPath ? Path.join(global.MetadataPath, 'tmp') : os.tmpdir()
+      await fs.ensureDir(tmpDir)
+      localOutputPath = Path.join(tmpDir, `podcast-dl-${Date.now()}-${Path.basename(podcastEpisodeDownload.targetPath)}`)
+    }
+
+    ffmpeg.addOutput(localOutputPath)
 
     const stderrLines = []
     ffmpeg.on('stderr', (stderrLine) => {
@@ -289,10 +299,13 @@ module.exports.downloadPodcastEpisode = (podcastEpisodeDownload) => {
     ffmpeg.on('start', (cmd) => {
       Logger.debug(`[FfmpegHelpers] downloadPodcastEpisode: Cmd: ${cmd}`)
     })
-    ffmpeg.on('error', (err) => {
+    ffmpeg.on('error', async (err) => {
       Logger.error(`[FfmpegHelpers] downloadPodcastEpisode: Error ${err}`)
       if (stderrLines.length) {
         Logger.error(`Full stderr dump for episode url "${podcastEpisodeDownload.url}": ${stderrLines.join('\n')}`)
+      }
+      if (isOutputGcs) {
+        await fs.remove(localOutputPath).catch(() => {})
       }
       resolve({
         success: false
@@ -306,7 +319,23 @@ module.exports.downloadPodcastEpisode = (podcastEpisodeDownload) => {
       }
       Logger.debug(`[FfmpegHelpers] downloadPodcastEpisode: Progress estimate ${progressPercent.toFixed(0)}% (${progress?.targetSize || 'N/A'} KB) for "${podcastEpisodeDownload.url}"`)
     })
-    ffmpeg.on('end', () => {
+    ffmpeg.on('end', async () => {
+      if (isOutputGcs) {
+        try {
+          const gcsProvider = StorageManager.getProvider(podcastEpisodeDownload.targetPath)
+          const parsed = gcsProvider.parsePath(podcastEpisodeDownload.targetPath)
+          await gcsProvider.getBucket(parsed.bucketName).upload(localOutputPath, {
+            destination: parsed.key
+          })
+          await fs.remove(localOutputPath).catch(() => {})
+        } catch (uploadErr) {
+          Logger.error(`[FfmpegHelpers] downloadPodcastEpisode: Failed to upload episode to GCS "${podcastEpisodeDownload.targetPath}": ${uploadErr.message}`)
+          await fs.remove(localOutputPath).catch(() => {})
+          return resolve({
+            success: false
+          })
+        }
+      }
       Logger.debug(`[FfmpegHelpers] downloadPodcastEpisode: Complete`)
       resolve({
         success: true

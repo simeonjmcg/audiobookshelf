@@ -6,6 +6,8 @@ const ffmpegHelpers = require('../utils/ffmpegHelpers')
 const TaskManager = require('./TaskManager')
 const Task = require('../objects/Task')
 const fileUtils = require('../utils/fileUtils')
+const StorageManager = require('../storage/StorageManager')
+const CoverManager = require('./CoverManager')
 
 /**
  * @typedef UpdateMetadataOptions
@@ -152,6 +154,7 @@ class AudioMetadataMangaer {
 
     // Ensure target audio files are writable
     for (const af of task.data.audioFiles) {
+      if (StorageManager.isGcsPath(af.path)) continue
       try {
         await fs.access(af.path, fs.constants.W_OK)
       } catch (err) {
@@ -199,20 +202,28 @@ class AudioMetadataMangaer {
       return
     }
 
+    const localCoverPath = task.data.coverPath ? await CoverManager.getLocalCoverPath(task.data.libraryItemId, task.data.coverPath) : null
+
     // Tag audio files
     let cummulativeProgress = 0
     for (const af of task.data.audioFiles) {
       const audioFileRelativeDuration = af.duration / task.data.duration
+      const isGcsAudio = StorageManager.isGcsPath(af.path)
       SocketAuthority.adminEmitter('track_started', {
         libraryItemId: task.data.libraryItemId,
         ino: af.ino
       })
 
       // Backup audio file
+      let backupFilePath = null
       if (task.data.options.backupFiles) {
         try {
-          const backupFilePath = Path.join(task.data.itemCachePath, af.filename)
-          await fs.copy(af.path, backupFilePath)
+          backupFilePath = Path.join(task.data.itemCachePath, af.filename)
+          if (isGcsAudio) {
+            await StorageManager.getProvider(af.path).getFile(af.path).download({ destination: backupFilePath })
+          } else {
+            await fs.copy(af.path, backupFilePath)
+          }
           Logger.debug(`[AudioMetadataManager] Backed up audio file at "${backupFilePath}"`)
         } catch (err) {
           Logger.error(`[AudioMetadataManager] Failed to backup audio file "${af.path}"`, err)
@@ -227,11 +238,31 @@ class AudioMetadataMangaer {
         }
       }
 
+      let stagedAudioPath = null
       try {
-        await ffmpegHelpers.addCoverAndMetadataToFile(af.path, task.data.coverPath, ffmetadataPath, af.index, task.data.mimeType, (progress) => {
+        let targetAudioPath = af.path
+        if (isGcsAudio) {
+          stagedAudioPath = Path.join(task.data.itemCachePath, `embed-${Date.now()}-${af.filename}`)
+          if (backupFilePath && (await fs.pathExists(backupFilePath))) {
+            await fs.copy(backupFilePath, stagedAudioPath)
+          } else {
+            await StorageManager.getProvider(af.path).getFile(af.path).download({ destination: stagedAudioPath })
+          }
+          targetAudioPath = stagedAudioPath
+        }
+
+        await ffmpegHelpers.addCoverAndMetadataToFile(targetAudioPath, localCoverPath, ffmetadataPath, af.index, task.data.mimeType, (progress) => {
           SocketAuthority.adminEmitter('task_progress', { libraryItemId: task.data.libraryItemId, progress: cummulativeProgress + progress * audioFileRelativeDuration })
           SocketAuthority.adminEmitter('track_progress', { libraryItemId: task.data.libraryItemId, ino: af.ino, progress })
         })
+
+        if (isGcsAudio) {
+          const gcsProvider = StorageManager.getProvider(af.path)
+          const parsed = gcsProvider.parsePath(af.path)
+          await gcsProvider.getBucket(parsed.bucketName).upload(stagedAudioPath, {
+            destination: parsed.key
+          })
+        }
         Logger.info(`[AudioMetadataManager] Successfully tagged audio file "${af.path}"`)
       } catch (err) {
         Logger.error(`[AudioMetadataManager] Failed to tag audio file "${af.path}"`, err)
@@ -243,6 +274,10 @@ class AudioMetadataMangaer {
         task.setFailed(taskFailedString)
         this.handleTaskFinished(task)
         return
+      } finally {
+        if (stagedAudioPath) {
+          await fs.remove(stagedAudioPath).catch(() => {})
+        }
       }
 
       SocketAuthority.adminEmitter('track_finished', {

@@ -25,6 +25,29 @@ function sanitizeArchivePath(filename) {
 class AbstractComicBookExtractor {
   constructor(comicPath) {
     this.comicPath = comicPath
+    this.tempComicPath = null
+  }
+
+  async ensureLocalComicPath() {
+    const StorageManager = require('../storage/StorageManager')
+    if (!StorageManager.isGcsPath(this.comicPath)) {
+      return this.comicPath
+    }
+    const tmpDir = global.MetadataPath ? Path.join(global.MetadataPath, 'tmp') : os.tmpdir()
+    await fs.ensureDir(tmpDir)
+    const basename = Path.basename(this.comicPath.replace(/^gcs?:\/\/[^/]+\//, ''))
+    this.tempComicPath = Path.join(tmpDir, `comic-${Date.now()}-${basename}`)
+    await StorageManager.getProvider(this.comicPath).getFile(this.comicPath).download({ destination: this.tempComicPath })
+    Logger.debug(`[ComicBookExtractor] Downloaded GCS comic to temp "${this.tempComicPath}"`)
+    return this.tempComicPath
+  }
+
+  cleanupLocalComicPath() {
+    if (this.tempComicPath) {
+      const tempPath = this.tempComicPath
+      this.tempComicPath = null
+      fs.remove(tempPath).catch(() => {})
+    }
   }
 
   async getBuffer() {
@@ -72,8 +95,9 @@ class CbrComicBookExtractor extends AbstractComicBookExtractor {
     this.tmpDir = global.MetadataPath ? Path.join(global.MetadataPath, 'tmp') : os.tmpdir()
     await fs.ensureDir(this.tmpDir)
     if (!(await isWritable(this.tmpDir))) throw new Error(`[CbrComicBookExtractor] Temp directory "${this.tmpDir}" is not writable`)
+    const localComicPath = await this.ensureLocalComicPath()
     this.archive = await unrar.createExtractorFromFile({
-      filepath: this.comicPath,
+      filepath: localComicPath,
       targetPath: this.tmpDir,
       filenameTransform: sanitizeArchivePath
     })
@@ -132,6 +156,7 @@ class CbrComicBookExtractor extends AbstractComicBookExtractor {
   }
 
   close() {
+    this.cleanupLocalComicPath()
     Logger.debug(`[CbrComicBookExtractor] Closed comic book "${this.comicPath}"`)
   }
 }
@@ -184,7 +209,8 @@ class CbzStreamZipComicBookExtractor extends AbstractComicBookExtractor {
   }
 
   async open() {
-    this.archive = new StreamZip.async({ file: this.comicPath })
+    const localComicPath = await this.ensureLocalComicPath()
+    this.archive = new StreamZip.async({ file: localComicPath })
     Logger.debug(`[CbzStreamZipComicBookExtractor] Opened comic book "${this.comicPath}"`)
   }
 
@@ -216,13 +242,20 @@ class CbzStreamZipComicBookExtractor extends AbstractComicBookExtractor {
   }
 
   close() {
+    if (!this.archive) {
+      this.cleanupLocalComicPath()
+      return
+    }
     this.archive
-      ?.close()
+      .close()
       .then(() => {
         Logger.debug(`[CbzStreamZipComicBookExtractor] Closed comic book "${this.comicPath}"`)
       })
       .catch((error) => {
         Logger.error(`[CbzStreamZipComicBookExtractor] Failed to close comic book "${this.comicPath}"`, error)
+      })
+      .finally(() => {
+        this.cleanupLocalComicPath()
       })
   }
 }
