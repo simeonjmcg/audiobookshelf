@@ -8,6 +8,8 @@ const Ffmpeg = require('../libs/fluentFfmpeg')
 const SocketAuthority = require('../SocketAuthority')
 const { isWritable, copyToExisting } = require('../utils/fileUtils')
 const TrackProgressMonitor = require('../objects/TrackProgressMonitor')
+const StorageManager = require('../storage/StorageManager')
+const CoverManager = require('./CoverManager')
 
 /**
  * @typedef AbMergeEncodeOptions
@@ -71,7 +73,7 @@ class AbMergeManager {
       inos: libraryItem.media.includedAudioFiles.map((f) => f.ino),
       tempFilepath,
       targetFilename,
-      targetFilepath: Path.join(libraryItemDir, targetFilename),
+      targetFilepath: StorageManager.isGcsPath(libraryItemDir) ? StorageManager.join(libraryItemDir, targetFilename) : Path.join(libraryItemDir, targetFilename),
       itemCachePath,
       ffmetadataObject: ffmpegHelpers.getFFMetadataObject(libraryItem, 1),
       chapters: libraryItem.media.chapters?.map((c) => ({ ...c })),
@@ -170,10 +172,11 @@ class AbMergeManager {
 
     // Write metadata to merged file
     try {
+      const localCoverPath = task.data.coverPath ? await CoverManager.getLocalCoverPath(libraryItem.id, task.data.coverPath) : null
       task.data.ffmpeg = new Ffmpeg()
       await ffmpegHelpers.addCoverAndMetadataToFile(
         task.data.tempFilepath,
-        task.data.coverPath,
+        localCoverPath,
         task.data.ffmetadataPath,
         1,
         'audio/mp4',
@@ -200,6 +203,8 @@ class AbMergeManager {
       return
     }
 
+    const isTargetGcs = StorageManager.isGcsPath(task.data.libraryItemDir)
+
     // Move library item tracks to cache
     for (const [index, trackPath] of task.data.originalTrackPaths.entries()) {
       const trackFilename = Path.basename(trackPath)
@@ -213,7 +218,16 @@ class AbMergeManager {
       }
 
       Logger.debug(`[AbMergeManager] Backing up original track "${trackPath}" to ${moveToPath}`)
-      if (index === 0) {
+      if (isTargetGcs || StorageManager.isGcsPath(trackPath)) {
+        try {
+          await StorageManager.getProvider(trackPath).getFile(trackPath).download({ destination: moveToPath })
+          if (index > 0) {
+            await StorageManager.delete(trackPath)
+          }
+        } catch (err) {
+          Logger.error(`[AbMergeManager] Failed to backup GCS track "${trackPath}" to "${moveToPath}"`, err)
+        }
+      } else if (index === 0) {
         // copy the first track to the cache directory
         await fs.copy(trackPath, moveToPath).catch((err) => {
           Logger.error(`[AbMergeManager] Failed to copy track "${trackPath}" to "${moveToPath}"`, err)
@@ -229,9 +243,23 @@ class AbMergeManager {
     // Move m4b to target, preserving the original track's permissions
     Logger.debug(`[AbMergeManager] Moving m4b from ${task.data.tempFilepath} to ${task.data.targetFilepath}`)
     try {
-      await copyToExisting(task.data.tempFilepath, task.data.originalTrackPaths[0])
-      await fs.rename(task.data.originalTrackPaths[0], task.data.targetFilepath)
-      await fs.remove(task.data.tempFilepath)
+      if (isTargetGcs) {
+        const gcsProvider = StorageManager.getProvider(task.data.targetFilepath)
+        const parsed = gcsProvider.parsePath(task.data.targetFilepath)
+        await gcsProvider.getBucket(parsed.bucketName).upload(task.data.tempFilepath, {
+          destination: parsed.key
+        })
+        if (task.data.originalTrackPaths[0] && task.data.originalTrackPaths[0] !== task.data.targetFilepath) {
+          await StorageManager.delete(task.data.originalTrackPaths[0]).catch((err) => {
+            Logger.warn(`[AbMergeManager] Failed to delete original GCS track "${task.data.originalTrackPaths[0]}": ${err.message}`)
+          })
+        }
+        await fs.remove(task.data.tempFilepath)
+      } else {
+        await copyToExisting(task.data.tempFilepath, task.data.originalTrackPaths[0])
+        await fs.rename(task.data.originalTrackPaths[0], task.data.targetFilepath)
+        await fs.remove(task.data.tempFilepath)
+      }
     } catch (err) {
       Logger.error(`[AbMergeManager] Failed to move m4b from ${task.data.tempFilepath} to ${task.data.targetFilepath}`, err)
       const taskFailedString = {

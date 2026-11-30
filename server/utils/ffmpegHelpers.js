@@ -542,6 +542,7 @@ async function mergeAudioFiles(audioTracks, duration, itemCachePath, outputFileP
   const isOneTrack = audioTracks.length === 1
 
   let concatFilePath = null
+  let stagedInputPath = null
   if (!isOneTrack) {
     concatFilePath = Path.join(itemCachePath, 'files.txt')
     if ((await writeConcatFile(audioTracks, concatFilePath)) == null) {
@@ -549,7 +550,27 @@ async function mergeAudioFiles(audioTracks, duration, itemCachePath, outputFileP
     }
     ffmpeg.input(concatFilePath).inputOptions(['-safe 0', '-f concat', '-protocol_whitelist file,crypto,data,http,https,tcp,tls'])
   } else {
-    ffmpeg.input(audioTracks[0].metadata.path).inputOptions(firstTrackIsM4b ? ['-f mp4'] : [])
+    const StorageManager = require('../storage/StorageManager')
+    let inputPath = audioTracks[0].metadata.path
+    const inputOptions = firstTrackIsM4b ? ['-f mp4'] : []
+    if (StorageManager.isGcsPath(inputPath)) {
+      let signedUrl = null
+      try {
+        signedUrl = await StorageManager.getSignedUrl(inputPath, { expiryHours: 6 })
+      } catch (err) {
+        Logger.warn(`[ffmpegHelpers] Failed to generate signed URL for "${inputPath}", staging locally: ${err.message}`)
+      }
+      if (signedUrl) {
+        inputPath = signedUrl
+        inputOptions.push('-protocol_whitelist file,crypto,data,http,https,tcp,tls')
+      } else {
+        stagedInputPath = Path.join(itemCachePath, `input-${Date.now()}-${Path.basename(inputPath)}`)
+        Logger.info(`[ffmpegHelpers] Staging GCS audio file locally for merge: "${inputPath}" -> "${stagedInputPath}"`)
+        await StorageManager.getProvider(inputPath).getFile(inputPath).download({ destination: stagedInputPath })
+        inputPath = stagedInputPath
+      }
+    }
+    ffmpeg.input(inputPath).inputOptions(inputOptions)
   }
 
   //const logLevel = process.env.NODE_ENV === 'production' ? 'error' : 'warning'
@@ -582,6 +603,7 @@ async function mergeAudioFiles(audioTracks, duration, itemCachePath, outputFileP
       })
       .on('end', async (stdout, stderr) => {
         if (concatFilePath) await fs.remove(concatFilePath)
+        if (stagedInputPath) await fs.remove(stagedInputPath).catch(() => {})
         Logger.debug('[ffmpegHelpers] ffmpeg stdout:', stdout)
         Logger.debug('[ffmpegHelpers] ffmpeg stderr:', stderr)
         Logger.debug(`[ffmpegHelpers] Audio Files Merged Successfully`)
@@ -589,6 +611,7 @@ async function mergeAudioFiles(audioTracks, duration, itemCachePath, outputFileP
       })
       .on('error', async (err, stdout, stderr) => {
         if (concatFilePath) await fs.remove(concatFilePath)
+        if (stagedInputPath) await fs.remove(stagedInputPath).catch(() => {})
         if (err.message && err.message.includes('SIGKILL')) {
           Logger.info(`[ffmpegHelpers] Merge Audio Files Killed by User`)
           reject(new Error('FFMPEG_CANCELED'))
