@@ -54,7 +54,7 @@ class AuthorFinder {
 
     return downloadImageFile(url, outputPath).then(async () => {
       const StorageManager = require('../storage/StorageManager')
-      await StorageManager.saveMetadataFile(outputPath)
+      await StorageManager.uploadMetadataFileToGcs(outputPath)
       return {
         path: outputPath
       }

@@ -332,7 +332,7 @@ class CoverManager {
           })
         }
       } else {
-        await StorageManager.saveMetadataFile(localCoverPath)
+        await StorageManager.uploadMetadataFileToGcs(localCoverPath)
       }
 
       await CacheManager.purgeCoverCache(libraryItemId)
@@ -393,7 +393,7 @@ class CoverManager {
           })
         }
       } else {
-        await StorageManager.saveMetadataFile(localCoverPath)
+        await StorageManager.uploadMetadataFileToGcs(localCoverPath)
       }
 
       await CacheManager.purgeCoverCache(libraryItemId)
@@ -446,7 +446,7 @@ class CoverManager {
       await fs.rename(temppath, coverFullPath)
 
       await this.removeOldCovers(coverDirPath, '.' + imgtype.ext)
-      await StorageManager.saveMetadataFile(coverFullPath)
+      await StorageManager.uploadMetadataFileToGcs(coverFullPath)
       await CacheManager.purgeCoverCache(libraryItemId)
 
       Logger.info(`[CoverManager] Downloaded libraryItem cover "${coverFullPath}" from url "${url}"`)

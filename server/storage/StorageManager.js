@@ -145,7 +145,7 @@ class StorageManager {
   /**
    * Translates a metadata path (e.g. /metadata/authors/abc.jpg or gcs://.../metadata/authors/abc.jpg)
    * to its corresponding GCS URI, local cache path, and storage key.
-   * @param {string} filePath 
+   * @param {string} filePath
    * @returns {{ gcsUri: string, localPath: string, key: string }|null}
    */
   resolveMetadataPaths(filePath) {
@@ -177,7 +177,7 @@ class StorageManager {
   /**
    * Ensures that a metadata file (author image, cover, metadata.json) exists in the local
    * ephemeral cache. If not found locally, downloads it on-demand from GCS.
-   * @param {string} filePath 
+   * @param {string} filePath
    * @returns {Promise<string|null>} returns the local path if available/downloaded, or null
    */
   async ensureLocalMetadata(filePath) {
@@ -186,7 +186,13 @@ class StorageManager {
 
     // If file already exists locally and is non-empty, return it immediately
     try {
-      if ((await fs.pathExists(filePath)) && (await fs.stat(filePath).then((s) => s.size > 0).catch(() => false))) {
+      if (
+        (await fs.pathExists(filePath)) &&
+        (await fs
+          .stat(filePath)
+          .then((s) => s.size > 0)
+          .catch(() => false))
+      ) {
         return filePath
       }
     } catch (err) {}
@@ -197,7 +203,13 @@ class StorageManager {
     }
 
     try {
-      if ((await fs.pathExists(resolved.localPath)) && (await fs.stat(resolved.localPath).then((s) => s.size > 0).catch(() => false))) {
+      if (
+        (await fs.pathExists(resolved.localPath)) &&
+        (await fs
+          .stat(resolved.localPath)
+          .then((s) => s.size > 0)
+          .catch(() => false))
+      ) {
         return resolved.localPath
       }
     } catch (err) {}
@@ -222,10 +234,11 @@ class StorageManager {
   }
 
   /**
-   * Upload a newly saved or updated local metadata file to GCS
-   * @param {string} localPath 
+   * Upload an already-saved local metadata file to GCS.
+   * No-op when GCS is not enabled; local metadata files are already on disk.
+   * @param {string} localPath
    */
-  async saveMetadataFile(localPath) {
+  async uploadMetadataFileToGcs(localPath) {
     const resolved = this.resolveMetadataPaths(localPath)
     if (!resolved || !this.gcsProvider) return
     const fs = require('../libs/fsExtra')
@@ -244,7 +257,7 @@ class StorageManager {
 
   /**
    * Remove a metadata file locally and from GCS
-   * @param {string} filePath 
+   * @param {string} filePath
    */
   async removeMetadataFile(filePath) {
     const resolved = this.resolveMetadataPaths(filePath)

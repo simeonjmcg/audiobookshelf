@@ -215,7 +215,7 @@ describe('StorageManager & Providers', () => {
         file: sinon.stub().returns(mockFile)
       })
 
-      await StorageManager.saveMetadataFile('/metadata/authors/new-author.jpg')
+      await StorageManager.uploadMetadataFileToGcs('/metadata/authors/new-author.jpg')
       expect(mockFile.save.calledOnce).to.be.true
       expect(mockFile.save.firstCall.args[1]).to.deep.equal({ resumable: false })
     })
