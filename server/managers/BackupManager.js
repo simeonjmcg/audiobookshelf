@@ -202,7 +202,7 @@ class BackupManager {
     backup.fileSize = await getFileSize(backup.fullPath)
 
     const StorageManager = require('../storage/StorageManager')
-    await StorageManager.uploadMetadataFileToGcs(backup.fullPath)
+    await StorageManager.uploadFile(backup.fullPath)
 
     const existingBackupIndex = this.backups.findIndex((b) => b.id === backup.id)
     if (existingBackupIndex >= 0) {
@@ -574,7 +574,7 @@ class BackupManager {
       newBackup.fileSize = await getFileSize(newBackup.fullPath)
 
       const StorageManager = require('../storage/StorageManager')
-      await StorageManager.uploadMetadataFileToGcs(newBackup.fullPath)
+      await StorageManager.uploadFile(newBackup.fullPath)
 
       const existingIndex = this.backups.findIndex((b) => b.id === newBackup.id)
       if (existingIndex >= 0) {

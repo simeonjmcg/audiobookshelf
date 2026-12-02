@@ -49,6 +49,10 @@ class StorageManager {
     return this.getProvider(path).type === 'gcs'
   }
 
+  isRemotePath(path) {
+    return this.getProvider(path).type !== 'local'
+  }
+
   async pathExists(path) {
     return this.getProvider(path).pathExists(path)
   }
@@ -120,6 +124,69 @@ class StorageManager {
 
   async writeFile(path, data, options = null) {
     return this.getProvider(path).writeFile(path, data, options)
+  }
+
+  /**
+   * Upload/copy a local file to a destination path, or mirror a local metadata
+   * file to remote storage when destPath is omitted or equals localPath.
+   *
+   * @param {string} localPath
+   * @param {string} [destPath]
+   */
+  async uploadFile(localPath, destPath = null) {
+    if (destPath && destPath !== localPath) {
+      return this.getProvider(destPath).uploadFile(localPath, destPath)
+    }
+
+    const resolved = this.resolveMetadataPaths(localPath)
+    if (!resolved || !this.gcsProvider) return
+    const fs = require('../libs/fsExtra')
+
+    try {
+      if (!(await fs.pathExists(resolved.localPath))) return
+      await this.getProvider(resolved.gcsUri).uploadFile(resolved.localPath, resolved.gcsUri)
+      Logger.debug(`[StorageManager] Uploaded metadata file to GCS: "${resolved.localPath}" -> "${resolved.gcsUri}"`)
+    } catch (err) {
+      Logger.error(`[StorageManager] Failed to upload metadata file to GCS: ${err.message}`)
+    }
+  }
+
+  async downloadFile(srcPath, localDestPath) {
+    return this.getProvider(srcPath).downloadFile(srcPath, localDestPath)
+  }
+
+  /**
+   * Ensure any file (local, remote metadata, or remote library file) is readable locally.
+   * For local files, returns the path if it exists. For remote files, downloads to cacheDestPath if needed.
+   *
+   * @param {string} filePath
+   * @param {string} cacheDestPath
+   * @returns {Promise<string|null>}
+   */
+  async ensureLocalFile(filePath, cacheDestPath) {
+    if (!filePath) return null
+    const fs = require('../libs/fsExtra')
+
+    const localMetadataPath = await this.ensureLocalMetadata(filePath)
+    if (localMetadataPath) return localMetadataPath
+
+    if (!this.isRemotePath(filePath)) {
+      return (await fs.pathExists(filePath)) ? filePath : null
+    }
+
+    if ((await fs.pathExists(cacheDestPath)) && (await fs.stat(cacheDestPath).then((s) => s.size > 0).catch(() => false))) {
+      return cacheDestPath
+    }
+
+    try {
+      await fs.ensureDir(Path.dirname(cacheDestPath))
+      await this.downloadFile(filePath, cacheDestPath)
+      Logger.debug(`[StorageManager] Downloaded remote file to local cache: "${cacheDestPath}"`)
+      return cacheDestPath
+    } catch (err) {
+      Logger.error(`[StorageManager] Failed to download remote file "${filePath}": ${err.message}`)
+      return null
+    }
   }
 
   createReadStream(path, options = {}) {
@@ -230,28 +297,6 @@ class StorageManager {
     } catch (err) {
       Logger.error(`[StorageManager] Failed to download metadata file from GCS "${resolved.key}": ${err.message}`)
       return null
-    }
-  }
-
-  /**
-   * Upload an already-saved local metadata file to GCS.
-   * No-op when GCS is not enabled; local metadata files are already on disk.
-   * @param {string} localPath
-   */
-  async uploadMetadataFileToGcs(localPath) {
-    const resolved = this.resolveMetadataPaths(localPath)
-    if (!resolved || !this.gcsProvider) return
-    const fs = require('../libs/fsExtra')
-
-    try {
-      if (!(await fs.pathExists(resolved.localPath))) return
-      const file = this.gcsProvider.getBucket().file(resolved.key)
-      await file.save(await fs.readFile(resolved.localPath), {
-        resumable: false
-      })
-      Logger.debug(`[StorageManager] Uploaded metadata file to GCS: "${resolved.localPath}" -> "${resolved.gcsUri}"`)
-    } catch (err) {
-      Logger.error(`[StorageManager] Failed to upload metadata file to GCS: ${err.message}`)
     }
   }
 

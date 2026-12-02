@@ -206,18 +206,16 @@ describe('StorageManager & Providers', () => {
 
     it('should upload local metadata file to GCS', async () => {
       sinon.stub(fs, 'pathExists').resolves(true)
-      sinon.stub(fs, 'readFile').resolves(Buffer.from('fake image content'))
 
-      const mockFile = {
-        save: sinon.stub().resolves()
+      const mockBucket = {
+        upload: sinon.stub().resolves()
       }
-      sinon.stub(gcsProvider, 'getBucket').returns({
-        file: sinon.stub().returns(mockFile)
-      })
+      sinon.stub(gcsProvider, 'getBucket').returns(mockBucket)
 
-      await StorageManager.uploadMetadataFileToGcs('/metadata/authors/new-author.jpg')
-      expect(mockFile.save.calledOnce).to.be.true
-      expect(mockFile.save.firstCall.args[1]).to.deep.equal({ resumable: false })
+      await StorageManager.uploadFile('/metadata/authors/new-author.jpg')
+      expect(mockBucket.upload.calledOnce).to.be.true
+      expect(mockBucket.upload.firstCall.args[0]).to.equal('/metadata/authors/new-author.jpg')
+      expect(mockBucket.upload.firstCall.args[1]).to.deep.equal({ destination: 'metadata/authors/new-author.jpg' })
     })
 
     it('should remove metadata file from GCS and local', async () => {

@@ -542,6 +542,16 @@ class GcsStorageProvider {
     await file.save(data, { metadata })
   }
 
+  async uploadFile(localPath, destPath) {
+    this.clearStatCache(destPath)
+    const { bucketName, key } = this.parsePath(destPath)
+    await this.getBucket(bucketName).upload(localPath, { destination: key })
+  }
+
+  async downloadFile(srcPath, localDestPath) {
+    await this.getFile(srcPath).download({ destination: localDestPath })
+  }
+
   createReadStream(path, options = {}) {
     const file = this.getFile(path)
     return file.createReadStream(options)

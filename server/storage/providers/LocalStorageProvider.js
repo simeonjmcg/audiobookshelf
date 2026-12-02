@@ -84,6 +84,18 @@ class LocalStorageProvider {
     return fs.writeFile(path, data, options)
   }
 
+  async uploadFile(localPath, destPath) {
+    if (localPath !== destPath) {
+      await fs.copy(localPath, destPath, { overwrite: true })
+    }
+  }
+
+  async downloadFile(srcPath, localDestPath) {
+    if (srcPath !== localDestPath) {
+      await fs.copy(srcPath, localDestPath, { overwrite: true })
+    }
+  }
+
   createReadStream(path, options) {
     return fs.createReadStream(path, options)
   }
