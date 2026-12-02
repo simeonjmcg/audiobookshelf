@@ -20,6 +20,7 @@ const LibraryFile = require('../objects/files/LibraryFile')
 
 const RssFeedManager = require('../managers/RssFeedManager')
 const CoverManager = require('../managers/CoverManager')
+const StorageManager = require('../storage/StorageManager')
 
 const LibraryScan = require('./LibraryScan')
 const OpfFileScanner = require('./OpfFileScanner')
@@ -147,7 +148,7 @@ class BookScanner {
     }
 
     // Check if cover was removed
-    if (media.coverPath && libraryItemData.imageLibraryFilesRemoved.some((lf) => lf.metadata.path === media.coverPath) && !(await fsExtra.pathExists(media.coverPath))) {
+    if (media.coverPath && libraryItemData.imageLibraryFilesRemoved.some((lf) => lf.metadata.path === media.coverPath) && !(await StorageManager.pathExists(media.coverPath))) {
       media.coverPath = null
       hasMediaChanges = true
     }
@@ -357,7 +358,7 @@ class BookScanner {
           hasMediaChanges = true
         }
       } else if (key === 'coverPath') {
-        if (media.coverPath && media.coverPath !== bookMetadata.coverPath && !(await fsExtra.pathExists(media.coverPath))) {
+        if (media.coverPath && media.coverPath !== bookMetadata.coverPath && !(await StorageManager.pathExists(media.coverPath)) && !(await StorageManager.ensureLocalMetadata(media.coverPath))) {
           libraryScan.addLog(LogLevel.DEBUG, `Updating book cover "${media.coverPath}" => "${bookMetadata.coverPath}" for book "${bookMetadata.title}" - original cover path does not exist`)
           media.coverPath = bookMetadata.coverPath
           hasMediaChanges = true

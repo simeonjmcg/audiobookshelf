@@ -524,7 +524,20 @@ class LibraryScanner {
         Logger.info(`[LibraryScanner] No important changes to scan for in folder "${folderId}"`)
         continue
       }
-      const folderScanResults = await this.scanFolderUpdates(library, folder, fileUpdateGroup, folderGroups[folderId].fileUpdates)
+
+      const lockKey = `scan_library_${libraryId}`
+      const acquired = await tryAdvisoryLock(Database.sequelize, lockKey)
+      if (!acquired) {
+        Logger.warn(`[LibraryScanner] Library ${libraryId} is currently being scanned by another instance - skipping watcher scan for folder "${folderId}"`)
+        continue
+      }
+
+      let folderScanResults = {}
+      try {
+        folderScanResults = await this.scanFolderUpdates(library, folder, fileUpdateGroup, folderGroups[folderId].fileUpdates)
+      } finally {
+        await releaseAdvisoryLock(Database.sequelize, lockKey)
+      }
       Logger.debug(`[LibraryScanner] Folder scan results`, folderScanResults)
 
       // Tally results to share with client

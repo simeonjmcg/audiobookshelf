@@ -331,6 +331,8 @@ class CoverManager {
             Logger.error(`[CoverManager] Failed to copy cover to "${finalCoverPath}": ${err.message}`)
           })
         }
+      } else {
+        await StorageManager.saveMetadataFile(localCoverPath)
       }
 
       await CacheManager.purgeCoverCache(libraryItemId)
