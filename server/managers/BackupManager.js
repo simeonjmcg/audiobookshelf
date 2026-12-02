@@ -201,6 +201,9 @@ class BackupManager {
 
     backup.fileSize = await getFileSize(backup.fullPath)
 
+    const StorageManager = require('../storage/StorageManager')
+    await StorageManager.saveMetadataFile(backup.fullPath)
+
     const existingBackupIndex = this.backups.findIndex((b) => b.id === backup.id)
     if (existingBackupIndex >= 0) {
       Logger.warn(`[BackupManager] Backup already exists with id ${backup.id} - overwriting`)
@@ -233,6 +236,9 @@ class BackupManager {
    */
   async requestApplyBackup(apiCacheManager, backup, res) {
     Logger.info(`[BackupManager] Applying backup at "${backup.fullPath}"`)
+
+    const StorageManager = require('../storage/StorageManager')
+    await StorageManager.ensureLocalMetadata(backup.fullPath)
 
     const zip = new StreamZip.async({ file: backup.fullPath })
 
@@ -380,60 +386,130 @@ class BackupManager {
     }
   }
 
+  /**
+   * Read metadata from a local .audiobookshelf archive and return a Backup instance (or null if invalid).
+   *
+   * @param {string} fullFilePath
+   * @returns {Promise<Backup|null>}
+   */
+  async parseLocalBackupFile(fullFilePath) {
+    let zip = null
+    let backup = null
+    try {
+      zip = new StreamZip.async({ file: fullFilePath })
+      const entries = await zip.entries()
+
+      const detailsEntry = entries['details']
+      if (!detailsEntry) {
+        Logger.error(`[BackupManager] Backup "${fullFilePath}" missing details entry - skipping`)
+        await zip.close().catch(() => {})
+        return null
+      }
+      if (detailsEntry.size > 1024 * 1024) {
+        Logger.error(`[BackupManager] Backup "${fullFilePath}" details entry too large (${detailsEntry.size} bytes) - skipping`)
+        await zip.close().catch(() => {})
+        return null
+      }
+
+      const data = await zip.entryData('details')
+      const details = data.toString('utf8').split('\n')
+
+      backup = new Backup({ details, fullPath: fullFilePath })
+      const backupDialect = this.getBackupDialect(backup)
+      const databaseEntryName = this.getBackupEntryName(backupDialect)
+
+      if (!backupDialect || !entries[databaseEntryName]) {
+        Logger.error(`[BackupManager] Unsupported database backup format found "${backup.filename}"`)
+        await zip.close().catch(() => {})
+        return null
+      }
+    } catch (error) {
+      Logger.error(`[BackupManager] Failed to unzip backup "${fullFilePath}"`, error)
+      if (zip) await zip.close().catch(() => {})
+      return null
+    }
+
+    if (!backup.serverVersion) {
+      // Backups before v2
+      Logger.error(`[BackupManager] Old unsupported backup was found "${backup.filename}"`)
+    } else if (!backup.key) {
+      // Backups before sqlite migration
+      Logger.warn(`[BackupManager] Old unsupported backup was found "${backup.filename}" (pre sqlite migration)`)
+    }
+
+    backup.fileSize = await getFileSize(backup.fullPath)
+    await zip.close().catch(() => {})
+    return backup
+  }
+
+  /**
+   * Sync backups between GCS metadata/backups/ and local backupPath + this.backups.
+   * Ensures all replicas see backups stored in GCS and removes stale local copies deleted from GCS.
+   *
+   * @returns {Promise<void>}
+   */
+  async syncGcsBackups() {
+    const StorageManager = require('../storage/StorageManager')
+    if (!StorageManager.isGcsEnabled || !StorageManager.gcsProvider) return
+
+    const resolvedDir = StorageManager.resolveMetadataPaths(this.backupPath)
+    if (!resolvedDir) return
+
+    try {
+      const prefix = resolvedDir.key.endsWith('/') ? resolvedDir.key : `${resolvedDir.key}/`
+      const [gcsFiles] = await StorageManager.gcsProvider.getBucket().getFiles({ prefix })
+
+      const gcsFilenames = new Set()
+      for (const gcsFile of gcsFiles) {
+        if (!gcsFile.name.endsWith('.audiobookshelf')) continue
+        const filename = Path.posix.basename(gcsFile.name)
+        if (!filename) continue
+        gcsFilenames.add(filename)
+
+        const localPath = Path.join(this.backupPath, filename)
+        const existsLocally = (await fs.pathExists(localPath)) && (await fs.stat(localPath).then((s) => s.size > 0).catch(() => false))
+        if (!existsLocally) {
+          await fs.ensureDir(this.backupPath)
+          await gcsFile.download({ destination: localPath })
+          Logger.debug(`[BackupManager] Downloaded backup from GCS: "${gcsFile.name}" -> "${localPath}"`)
+        }
+
+        const alreadyLoaded = this.backups.some((b) => b.fullPath === localPath || b.filename === filename)
+        if (!alreadyLoaded) {
+          const backup = await this.parseLocalBackupFile(localPath)
+          if (backup && !this.backups.some((b) => b.id === backup.id)) {
+            this.backups.push(backup)
+            Logger.debug(`[BackupManager] Loaded GCS backup "${backup.id}"`)
+          }
+        }
+      }
+
+      // Remove backups from memory/local disk that were deleted from GCS by another instance
+      const removedBackups = this.backups.filter((b) => !gcsFilenames.has(b.filename))
+      for (const stale of removedBackups) {
+        this.backups = this.backups.filter((b) => b.id !== stale.id)
+        await fs.remove(stale.fullPath).catch(() => {})
+      }
+    } catch (error) {
+      Logger.error(`[BackupManager] Failed to sync backups from GCS: ${error.message}`)
+    }
+  }
+
   async loadBackups() {
     try {
+      await this.syncGcsBackups()
+
       const filesInDir = await fs.readdir(this.backupPath)
 
       for (let i = 0; i < filesInDir.length; i++) {
         const filename = filesInDir[i]
         if (filename.endsWith('.audiobookshelf')) {
           const fullFilePath = Path.join(this.backupPath, filename)
+          if (this.backups.some((b) => b.fullPath === fullFilePath)) continue
 
-          let zip = null
-          let backup = null
-          try {
-            zip = new StreamZip.async({ file: fullFilePath })
-            const entries = await zip.entries()
+          const backup = await this.parseLocalBackupFile(fullFilePath)
+          if (!backup) continue
 
-            const detailsEntry = entries['details']
-            if (!detailsEntry) {
-              Logger.error(`[BackupManager] Backup "${fullFilePath}" missing details entry - skipping`)
-              await zip.close().catch(() => {})
-              continue
-            }
-            if (detailsEntry.size > 1024 * 1024) {
-              Logger.error(`[BackupManager] Backup "${fullFilePath}" details entry too large (${detailsEntry.size} bytes) - skipping`)
-              await zip.close().catch(() => {})
-              continue
-            }
-
-            const data = await zip.entryData('details')
-            const details = data.toString('utf8').split('\n')
-
-            backup = new Backup({ details, fullPath: fullFilePath })
-            const backupDialect = this.getBackupDialect(backup)
-            const databaseEntryName = this.getBackupEntryName(backupDialect)
-
-            if (!backupDialect || !entries[databaseEntryName]) {
-              Logger.error(`[BackupManager] Unsupported database backup format found "${backup.filename}"`)
-              await zip.close().catch(() => {})
-              continue
-            }
-          } catch (error) {
-            Logger.error(`[BackupManager] Failed to unzip backup "${fullFilePath}"`, error)
-            if (zip) await zip.close().catch(() => {})
-            continue
-          }
-
-          if (!backup.serverVersion) {
-            // Backups before v2
-            Logger.error(`[BackupManager] Old unsupported backup was found "${backup.filename}"`)
-          } else if (!backup.key) {
-            // Backups before sqlite migration
-            Logger.warn(`[BackupManager] Old unsupported backup was found "${backup.filename}" (pre sqlite migration)`)
-          }
-
-          backup.fileSize = await getFileSize(backup.fullPath)
           const existingBackupWithId = this.backups.find((b) => b.id === backup.id)
           if (existingBackupWithId) {
             Logger.warn(`[BackupManager] Backup already loaded with id ${backup.id} - ignoring`)
@@ -442,7 +518,6 @@ class BackupManager {
           }
 
           Logger.debug(`[BackupManager] Backup found "${backup.id}"`)
-          await zip.close()
         }
       }
       Logger.info(`[BackupManager] ${this.backups.length} Backups Found`)

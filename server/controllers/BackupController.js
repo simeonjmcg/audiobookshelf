@@ -23,7 +23,8 @@ class BackupController {
    * @param {RequestWithUser} req
    * @param {Response} res
    */
-  getAll(req, res) {
+  async getAll(req, res) {
+    await this.backupManager.syncGcsBackups()
     res.json({
       backups: this.backupManager.backups.map((b) => b.toJSON()),
       backupLocation: this.backupManager.backupPath,
@@ -131,7 +132,10 @@ class BackupController {
    * @param {RequestWithUser} req
    * @param {Response} res
    */
-  download(req, res) {
+  async download(req, res) {
+    const StorageManager = require('../storage/StorageManager')
+    await StorageManager.ensureLocalMetadata(req.backup.fullPath)
+
     if (global.XAccel) {
       const encodedURI = fileUtils.encodeUriPath(global.XAccel + req.backup.fullPath)
       Logger.debug(`Use X-Accel to serve static file ${encodedURI}`)
@@ -161,7 +165,7 @@ class BackupController {
    * @param {Response} res
    * @param {NextFunction} next
    */
-  middleware(req, res, next) {
+  async middleware(req, res, next) {
     if (!req.user.isAdminOrUp) {
       Logger.error(`[BackupController] Non-admin user "${req.user.username}" attempting to access backups`)
       return res.sendStatus(403)
@@ -169,6 +173,10 @@ class BackupController {
 
     if (req.params.id) {
       req.backup = this.backupManager.backups.find((b) => b.id === req.params.id)
+      if (!req.backup) {
+        await this.backupManager.syncGcsBackups()
+        req.backup = this.backupManager.backups.find((b) => b.id === req.params.id)
+      }
       if (!req.backup) {
         return res.sendStatus(404)
       }
