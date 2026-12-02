@@ -48,11 +48,28 @@ class CacheManager {
     if (!['webp', 'jpeg', 'png'].includes(format) || !isUUID(libraryItemId) || !isValidCacheDimension(width) || (height !== null && !isValidCacheDimension(height))) {
       return res.sendStatus(400)
     }
-    res.type(`image/${format}`)
 
     const cachePath = Path.join(this.CoverCachePath, `${libraryItemId}_${width}${height ? `x${height}` : ''}`) + '.' + format
+    const StorageManager = require('../storage/StorageManager')
 
-    // Cache exists
+    // If GCS is enabled and this resized cover is already cached in GCS, redirect to a presigned URL
+    if (StorageManager.isGcsEnabled) {
+      const resolved = StorageManager.resolveMetadataPaths(cachePath)
+      if (resolved && (await StorageManager.pathExists(resolved.gcsUri).catch(() => false))) {
+        try {
+          const signedUrl = await StorageManager.getSignedUrl(resolved.gcsUri, { expiryHours: 12 })
+          if (signedUrl) {
+            return res.redirect(302, signedUrl)
+          }
+        } catch (err) {
+          Logger.warn(`[CacheManager] Failed to sign cached cover URL "${resolved.gcsUri}": ${err.message}`)
+        }
+      }
+    }
+
+    res.type(`image/${format}`)
+
+    // Local cache exists
     if (await fs.pathExists(cachePath)) {
       if (global.XAccel) {
         const encodedURI = encodeUriPath(global.XAccel + cachePath)
@@ -82,6 +99,13 @@ class CacheManager {
     const writtenFile = await resizeImage(localCoverPath, cachePath, width, height)
     if (!writtenFile) return res.sendStatus(500)
 
+    // Persist resized thumbnail to GCS so future requests (across replicas/restarts) can redirect to presigned URL
+    if (StorageManager.isGcsEnabled) {
+      await StorageManager.uploadFile(writtenFile).catch((err) => {
+        Logger.warn(`[CacheManager] Failed to upload cached cover to GCS: ${err.message}`)
+      })
+    }
+
     if (global.XAccel) {
       const encodedURI = encodeUriPath(global.XAccel + writtenFile)
       Logger.debug(`Use X-Accel to serve static file ${encodedURI}`)
@@ -102,15 +126,30 @@ class CacheManager {
 
   async purgeEntityCache(entityId, cachePath) {
     if (!entityId || !cachePath) return []
-    return Promise.all(
-      (await fs.readdir(cachePath)).reduce((promises, file) => {
-        if (file.startsWith(entityId)) {
-          Logger.debug(`[CacheManager] Going to purge ${file}`)
-          promises.push(this.removeCache(Path.join(cachePath, file)))
-        }
-        return promises
-      }, [])
-    )
+    const promises = (await fs.readdir(cachePath)).reduce((acc, file) => {
+      if (file.startsWith(entityId)) {
+        Logger.debug(`[CacheManager] Going to purge ${file}`)
+        acc.push(this.removeCache(Path.join(cachePath, file)))
+      }
+      return acc
+    }, [])
+
+    const StorageManager = require('../storage/StorageManager')
+    if (StorageManager.isGcsEnabled && StorageManager.gcsProvider) {
+      const resolvedDir = StorageManager.resolveMetadataPaths(cachePath)
+      if (resolvedDir) {
+        const prefix = `${resolvedDir.key.replace(/\/+$/, '')}/${entityId}`
+        promises.push(
+          StorageManager.gcsProvider
+            .getBucket()
+            .getFiles({ prefix })
+            .then(([files]) => Promise.all(files.map((f) => f.delete({ ignoreNotFound: true }).catch(() => {}))))
+            .catch((err) => Logger.warn(`[CacheManager] Failed to purge GCS cache for "${prefix}": ${err.message}`))
+        )
+      }
+    }
+
+    return Promise.all(promises)
   }
 
   removeCache(path) {
