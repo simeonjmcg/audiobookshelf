@@ -156,6 +156,76 @@ class StorageManager {
   }
 
   /**
+   * Resolve a path (remote URI or local metadata path mirrored remotely) to its
+   * remote URI if it exists in remote storage, or null otherwise.
+   *
+   * @param {string} filePath
+   * @returns {Promise<string|null>}
+   */
+  async resolveRemoteUri(filePath) {
+    if (!filePath) return null
+    if (this.isRemotePath(filePath)) return filePath
+    if (!this.isGcsEnabled) return null
+
+    const resolved = this.resolveMetadataPaths(filePath)
+    if (resolved && (await this.pathExists(resolved.gcsUri))) {
+      return resolved.gcsUri
+    }
+    return null
+  }
+
+  /**
+   * List files in a remote metadata directory corresponding to localDirPath.
+   * Returns null if remote metadata mirroring is disabled or localDirPath is not a metadata path.
+   *
+   * @param {string} localDirPath
+   * @param {object} [options]
+   * @param {string} [options.prefix='']
+   * @returns {Promise<Array<{ filename: string, remoteUri: string }>|null>}
+   */
+  async listRemoteMetadataFiles(localDirPath, { prefix = '' } = {}) {
+    if (!this.isGcsEnabled || !this.gcsProvider) return null
+
+    const resolvedDir = this.resolveMetadataPaths(localDirPath)
+    if (!resolvedDir) return null
+
+    const fullPrefix = `${resolvedDir.key.replace(/\/+$/, '')}/${prefix}`
+    const [files] = await this.gcsProvider.getBucket().getFiles({ prefix: fullPrefix })
+    return files
+      .map((f) => {
+        const filename = Path.posix.basename(f.name)
+        return {
+          filename,
+          remoteUri: `gcs://${this.defaultBucketName}/${f.name}`
+        }
+      })
+      .filter((entry) => Boolean(entry.filename))
+  }
+
+  /**
+   * Delete all remote metadata objects under localDirPath whose filename starts with filenamePrefix.
+   * No-op when remote metadata mirroring is disabled.
+   *
+   * @param {string} localDirPath
+   * @param {string} filenamePrefix
+   * @returns {Promise<void>}
+   */
+  async deleteRemoteMetadataPrefix(localDirPath, filenamePrefix) {
+    if (!this.isGcsEnabled || !this.gcsProvider) return
+
+    const resolvedDir = this.resolveMetadataPaths(localDirPath)
+    if (!resolvedDir) return
+
+    const prefix = `${resolvedDir.key.replace(/\/+$/, '')}/${filenamePrefix}`
+    try {
+      const [files] = await this.gcsProvider.getBucket().getFiles({ prefix })
+      await Promise.all(files.map((f) => f.delete({ ignoreNotFound: true }).catch(() => {})))
+    } catch (err) {
+      Logger.warn(`[StorageManager] Failed to delete remote metadata prefix "${prefix}": ${err.message}`)
+    }
+  }
+
+  /**
    * Ensure any file (local, remote metadata, or remote library file) is readable locally.
    * For local files, returns the path if it exists. For remote files, downloads to cacheDestPath if needed.
    *

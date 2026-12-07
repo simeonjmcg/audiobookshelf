@@ -315,4 +315,175 @@ describe('LibraryItemController', () => {
       expect(fakeRes.sendStatus.calledWith(403)).to.be.true
     })
   })
+
+  describe('getCover and sendStorageFile (GCS vs local)', () => {
+    const { PassThrough } = require('stream')
+    const StorageManager = require('../../../server/storage/StorageManager')
+    const CoverManager = require('../../../server/managers/CoverManager')
+
+    it('getCover?raw=1 redirects to signed URL for a gcs:// coverPath', async () => {
+      const lib = await Database.libraryModel.create({ name: 'Lib', mediaType: 'book' })
+      const folder = await Database.libraryFolderModel.create({ path: 'gcs://bucket/books', libraryId: lib.id })
+      const book = await Database.bookModel.create({
+        title: 'GCS Book',
+        coverPath: 'gcs://bucket/books/book1/cover.jpg',
+        audioFiles: [],
+        tags: [],
+        narrators: [],
+        genres: [],
+        chapters: []
+      })
+      const li = await Database.libraryItemModel.create({
+        libraryFiles: [],
+        mediaId: book.id,
+        mediaType: 'book',
+        libraryId: lib.id,
+        libraryFolderId: folder.id
+      })
+
+      sinon.stub(StorageManager, 'getSignedUrl').resolves('https://signed.example.com/cover.jpg')
+
+      const fakeRes = { redirect: sinon.spy(), sendStatus: sinon.spy(), sendFile: sinon.spy(), set: sinon.spy() }
+      const fakeReq = { params: { id: li.id }, query: { raw: '1' } }
+
+      await LibraryItemController.getCover.bind(apiRouter)(fakeReq, fakeRes)
+      expect(fakeRes.redirect.calledOnceWithExactly(302, 'https://signed.example.com/cover.jpg')).to.be.true
+      expect(fakeRes.sendFile.called).to.be.false
+    })
+
+    it('getCover?raw=1 redirects to signed URL for a local /metadata cover mirrored in GCS', async () => {
+      const lib = await Database.libraryModel.create({ name: 'Lib', mediaType: 'book' })
+      const folder = await Database.libraryFolderModel.create({ path: 'gcs://bucket/books', libraryId: lib.id })
+      const book = await Database.bookModel.create({
+        title: 'GCS Mirrored Cover',
+        coverPath: '/metadata/items/item-1/cover.jpg',
+        audioFiles: [],
+        tags: [],
+        narrators: [],
+        genres: [],
+        chapters: []
+      })
+      const li = await Database.libraryItemModel.create({
+        libraryFiles: [],
+        mediaId: book.id,
+        mediaType: 'book',
+        libraryId: lib.id,
+        libraryFolderId: folder.id
+      })
+
+      sinon.stub(StorageManager, 'isGcsEnabled').get(() => true)
+      sinon.stub(StorageManager, 'resolveMetadataPaths').returns({
+        gcsUri: `gcs://bucket/metadata/items/${li.id}/cover.jpg`,
+        localPath: `/metadata/items/${li.id}/cover.jpg`,
+        key: `metadata/items/${li.id}/cover.jpg`
+      })
+      sinon.stub(StorageManager, 'pathExists').resolves(true)
+      sinon.stub(StorageManager, 'getSignedUrl').resolves('https://signed.example.com/mirrored-cover.jpg')
+
+      const fakeRes = { redirect: sinon.spy(), sendStatus: sinon.spy(), sendFile: sinon.spy(), set: sinon.spy() }
+      const fakeReq = { params: { id: li.id }, query: { raw: '1' } }
+
+      await LibraryItemController.getCover.bind(apiRouter)(fakeReq, fakeRes)
+      expect(fakeRes.redirect.calledOnceWithExactly(302, 'https://signed.example.com/mirrored-cover.jpg')).to.be.true
+    })
+
+    it('getCover?raw=1 serves local file via res.sendFile when not in GCS', async () => {
+      const lib = await Database.libraryModel.create({ name: 'Lib', mediaType: 'book' })
+      const folder = await Database.libraryFolderModel.create({ path: '/books', libraryId: lib.id })
+      const book = await Database.bookModel.create({
+        title: 'Local Book',
+        coverPath: '/metadata/items/local-1/cover.jpg',
+        audioFiles: [],
+        tags: [],
+        narrators: [],
+        genres: [],
+        chapters: []
+      })
+      const li = await Database.libraryItemModel.create({
+        libraryFiles: [],
+        mediaId: book.id,
+        mediaType: 'book',
+        libraryId: lib.id,
+        libraryFolderId: folder.id
+      })
+
+      sinon.stub(StorageManager, 'isGcsEnabled').get(() => false)
+      sinon.stub(CoverManager, 'getLocalCoverPath').resolves('/metadata/items/local-1/cover.jpg')
+
+      const fakeRes = { redirect: sinon.spy(), sendStatus: sinon.spy(), sendFile: sinon.spy(), set: sinon.spy() }
+      const fakeReq = { params: { id: li.id }, query: { raw: '1' } }
+
+      await LibraryItemController.getCover.bind(apiRouter)(fakeReq, fakeRes)
+      expect(fakeRes.sendFile.calledOnceWithExactly('/metadata/items/local-1/cover.jpg')).to.be.true
+      expect(fakeRes.redirect.called).to.be.false
+    })
+
+    it('getLibraryFile redirects to signed URL for GCS file', async () => {
+      sinon.stub(StorageManager, 'getSignedUrl').resolves('https://signed.example.com/track.mp3')
+
+      const fakeRes = { redirect: sinon.spy(), setHeader: sinon.spy(), sendFile: sinon.spy() }
+      const fakeReq = {
+        libraryFile: { metadata: { path: 'gcs://bucket/books/track.mp3' } },
+        headers: {}
+      }
+
+      await LibraryItemController.getLibraryFile.bind(apiRouter)(fakeReq, fakeRes)
+      expect(fakeRes.redirect.calledOnceWithExactly('https://signed.example.com/track.mp3')).to.be.true
+      expect(fakeRes.sendFile.called).to.be.false
+    })
+
+    it('getLibraryFile falls back to 206 range stream when GCS signed URL fails', async () => {
+      sinon.stub(StorageManager, 'getSignedUrl').rejects(new Error('signBlob denied'))
+      sinon.stub(StorageManager, 'stat').resolves({ size: 1000 })
+      const fakeStream = new PassThrough()
+      sinon.stub(StorageManager, 'createReadStream').returns(fakeStream)
+
+      const fakeRes = new PassThrough()
+      fakeRes.writeHead = sinon.spy()
+      fakeRes.setHeader = sinon.spy()
+      const fakeReq = {
+        libraryFile: { metadata: { path: 'gcs://bucket/books/track.mp3' } },
+        headers: { range: 'bytes=100-199' },
+        on: sinon.spy()
+      }
+
+      await LibraryItemController.getLibraryFile.bind(apiRouter)(fakeReq, fakeRes)
+      expect(fakeRes.writeHead.calledOnce).to.be.true
+      expect(fakeRes.writeHead.firstCall.args[0]).to.equal(206)
+      expect(fakeRes.writeHead.firstCall.args[1]['Content-Range']).to.equal('bytes 100-199/1000')
+      expect(StorageManager.createReadStream.calledOnceWithExactly('gcs://bucket/books/track.mp3', { start: 100, end: 199 })).to.be.true
+    })
+
+    it('getLibraryFile serves local file via res.sendFile', async () => {
+      const fakeRes = {
+        setHeader: sinon.spy(),
+        sendFile: sinon.stub().callsFake((path, cb) => cb && cb(null))
+      }
+      const fakeReq = {
+        libraryFile: { metadata: { path: '/books/track.mp3' } },
+        headers: {}
+      }
+
+      await LibraryItemController.getLibraryFile.bind(apiRouter)(fakeReq, fakeRes)
+      expect(fakeRes.sendFile.calledOnce).to.be.true
+      expect(fakeRes.sendFile.firstCall.args[0]).to.equal('/books/track.mp3')
+    })
+
+    it('downloadLibraryFile redirects to signed URL with attachment disposition for GCS file', async () => {
+      const getSignedUrlStub = sinon.stub(StorageManager, 'getSignedUrl').resolves('https://signed.example.com/dl.m4b')
+
+      const fakeRes = { redirect: sinon.spy(), setHeader: sinon.spy(), download: sinon.spy() }
+      const fakeReq = {
+        user: { username: 'tester', canDownload: true },
+        libraryItem: { media: { title: 'Test Book' } },
+        libraryFile: { metadata: { path: 'gcs://bucket/books/book.m4b', filename: 'book.m4b' } },
+        headers: {}
+      }
+
+      await LibraryItemController.downloadLibraryFile.bind(apiRouter)(fakeReq, fakeRes)
+      expect(getSignedUrlStub.calledOnce).to.be.true
+      expect(getSignedUrlStub.firstCall.args[1].responseDisposition).to.equal('attachment; filename="book.m4b"')
+      expect(fakeRes.redirect.calledOnceWithExactly('https://signed.example.com/dl.m4b')).to.be.true
+    })
+  })
 })

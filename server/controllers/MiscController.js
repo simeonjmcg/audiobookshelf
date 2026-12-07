@@ -153,13 +153,9 @@ class MiscController {
                 }
               } else {
                 const tempFilePath = Path.join(uploadDir, uploadId)
-                if (isDestGcs) {
-                  const destGcsProvider = StorageManager.getProvider(filePath)
-                  const { bucketName, key } = destGcsProvider.parsePath(filePath)
-                  Logger.info(`[MiscController] Tus upload finished: uploading to gs://${bucketName}/${key}`)
-                  await destGcsProvider.getBucket(bucketName).upload(tempFilePath, {
-                    destination: key
-                  })
+                if (StorageManager.isRemotePath(filePath)) {
+                  Logger.info(`[MiscController] Tus upload finished: uploading to ${filePath}`)
+                  await StorageManager.uploadFile(tempFilePath, filePath)
                   await fs.remove(tempFilePath).catch(() => {})
                   await fs.remove(tempFilePath + '.info').catch(() => {})
                   Logger.info(`[MiscController] Tus upload finished: uploaded to ${filePath}`)
@@ -275,7 +271,7 @@ class MiscController {
     }
 
     // Podcasts should only be one folder deep
-    const isGcs = StorageManager.isGcsPath(folder.path)
+    const isRemote = StorageManager.isRemotePath(folder.path)
     const outputDirectoryParts = library.isPodcast ? [title] : [author, series, title]
     // `.filter(Boolean)` to strip out all the potentially missing details (eg: `author`)
     // before sanitizing all the directory parts to remove illegal chars and finally prepending
@@ -283,7 +279,7 @@ class MiscController {
     const cleanedOutputDirectoryParts = outputDirectoryParts.filter(Boolean).map((part) => sanitizeFilename(part))
     const outputDirectory = StorageManager.join(folder.path, ...cleanedOutputDirectoryParts)
 
-    if (!isGcs) {
+    if (!isRemote) {
       try {
         await fs.ensureDir(outputDirectory)
       } catch (error) {
@@ -297,13 +293,9 @@ class MiscController {
     for (const file of files) {
       const path = StorageManager.join(outputDirectory, sanitizeFilename(file.name))
 
-      if (isGcs) {
-        const gcsProvider = StorageManager.getProvider(path)
-        const { bucketName, key } = gcsProvider.parsePath(path)
-        await gcsProvider.getBucket(bucketName).upload(file.tempFilePath || file.path, {
-          destination: key
-        }).catch((error) => {
-          Logger.error('Failed to upload file to GCS', path, error)
+      if (isRemote) {
+        await StorageManager.uploadFile(file.tempFilePath || file.path, path).catch((error) => {
+          Logger.error('Failed to upload file to remote storage', path, error)
         })
       } else {
         await file

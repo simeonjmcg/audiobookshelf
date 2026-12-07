@@ -262,7 +262,7 @@ class ShareController {
     Logger.info(`[ShareController] Requested download for book "${itemTitle}" at "${itemPath}"`)
 
     try {
-      if (StorageManager.isGcsPath(itemPath)) {
+      if (StorageManager.isRemotePath(itemPath)) {
         if (libraryItem.isFile) {
           const audioMimeType = getAudioMimeTypeFromExtname(Path.extname(itemPath))
           const downloadFilename = Path.basename(libraryItem.relPath || itemPath)

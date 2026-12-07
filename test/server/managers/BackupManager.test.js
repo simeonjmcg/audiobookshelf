@@ -186,4 +186,56 @@ describe('BackupManager', () => {
     expect(error).to.be.an('error')
     expect(error.code).to.equal('SQLITE_CANTOPEN')
   })
+
+  describe('syncGcsBackups', () => {
+    const fs = require('../../../server/libs/fsExtra')
+    const StorageManager = require('../../../server/storage/StorageManager')
+
+    it('is a no-op when GCS is not enabled', async () => {
+      sinon.stub(StorageManager, 'isGcsEnabled').get(() => false)
+      const manager = new BackupManager()
+      await manager.syncGcsBackups()
+      expect(manager.backups).to.have.length(0)
+    })
+
+    it('downloads missing GCS backups, loads them, and prunes stale local backups', async () => {
+      const manager = new BackupManager()
+      global.ServerSettings = { backupPath: '/metadata/backups' }
+
+      const staleBackup = new Backup()
+      staleBackup.id = '2026-01-01T0000'
+      staleBackup.filename = '2026-01-01T0000.audiobookshelf'
+      staleBackup.fullPath = '/metadata/backups/2026-01-01T0000.audiobookshelf'
+      manager.backups = [staleBackup]
+
+      const newBackup = new Backup()
+      newBackup.id = '2026-12-01T2050'
+      newBackup.filename = '2026-12-01T2050.audiobookshelf'
+      newBackup.fullPath = '/metadata/backups/2026-12-01T2050.audiobookshelf'
+
+      sinon.stub(StorageManager, 'listRemoteMetadataFiles').resolves([
+        {
+          filename: '2026-12-01T2050.audiobookshelf',
+          remoteUri: 'gcs://smcgraw-abs-lib/metadata/backups/2026-12-01T2050.audiobookshelf'
+        }
+      ])
+      const downloadStub = sinon.stub(StorageManager, 'downloadFile').resolves()
+
+      sinon.stub(fs, 'pathExists').resolves(false)
+      sinon.stub(fs, 'ensureDir').resolves()
+      const fsRemoveStub = sinon.stub(fs, 'remove').resolves()
+      sinon.stub(manager, 'parseLocalBackupFile').resolves(newBackup)
+
+      await manager.syncGcsBackups()
+
+      expect(
+        downloadStub.calledOnceWithExactly(
+          'gcs://smcgraw-abs-lib/metadata/backups/2026-12-01T2050.audiobookshelf',
+          '/metadata/backups/2026-12-01T2050.audiobookshelf'
+        )
+      ).to.be.true
+      expect(manager.backups.map((b) => b.id)).to.deep.equal(['2026-12-01T2050'])
+      expect(fsRemoveStub.calledOnceWithExactly('/metadata/backups/2026-01-01T0000.audiobookshelf')).to.be.true
+    })
+  })
 })

@@ -38,6 +38,92 @@ const StorageManager = require('../storage/StorageManager')
  */
 
 /**
+ * Send a file from either remote storage (signed URL redirect with stream fallback)
+ * or local disk (res.download / res.sendFile).
+ *
+ * @param {Request} req
+ * @param {Response} res
+ * @param {string} filePath
+ * @param {object} [options]
+ * @param {string} [options.filename]
+ * @param {string} [options.contentType]
+ * @param {boolean} [options.attachment=false]
+ * @param {boolean} [options.supportRange=false]
+ * @param {object} [options.signedUrlOptions]
+ */
+async function sendStorageFile(req, res, filePath, options = {}) {
+  const { filename, contentType, attachment = false, supportRange = false, signedUrlOptions = {} } = options
+
+  if (StorageManager.isRemotePath(filePath)) {
+    try {
+      const signedOpts = { ...signedUrlOptions }
+      if (attachment && filename && !signedOpts.responseDisposition) {
+        signedOpts.responseDisposition = `attachment; filename="${filename}"`
+      }
+      const signedUrl = await StorageManager.getSignedUrl(filePath, signedOpts)
+      if (signedUrl) {
+        Logger.debug(`[LibraryItemController] Redirecting "${filePath}" to signed URL`)
+        return res.redirect(signedUrl)
+      }
+    } catch (err) {
+      Logger.warn(`[LibraryItemController] Signed URL unavailable for "${filePath}" (${err.message}), streaming directly...`)
+    }
+
+    try {
+      const stat = await StorageManager.stat(filePath)
+      const fileSize = Number(stat?.size || 0)
+
+      if (attachment && filename) {
+        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(filename)}"`)
+      }
+      if (contentType) {
+        res.setHeader('Content-Type', contentType)
+      }
+
+      const range = supportRange ? req.headers.range : null
+      if (range && fileSize > 0) {
+        const parts = range.replace(/bytes=/, '').split('-')
+        const start = parseInt(parts[0], 10)
+        const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1
+        const chunksize = end - start + 1
+
+        res.writeHead(206, {
+          'Content-Range': `bytes ${start}-${end}/${fileSize}`,
+          'Accept-Ranges': 'bytes',
+          'Content-Length': chunksize,
+          'Content-Type': contentType || 'application/octet-stream'
+        })
+        const stream = StorageManager.createReadStream(filePath, { start, end })
+        req.on('close', () => stream.destroy())
+        return stream.pipe(res)
+      }
+
+      if (supportRange) {
+        res.writeHead(200, {
+          'Content-Length': fileSize,
+          'Accept-Ranges': 'bytes',
+          'Content-Type': contentType || 'application/octet-stream'
+        })
+      } else if (fileSize > 0) {
+        res.setHeader('Content-Length', fileSize)
+      }
+
+      const stream = StorageManager.createReadStream(filePath)
+      req.on('close', () => stream.destroy())
+      return stream.pipe(res)
+    } catch (streamErr) {
+      Logger.error(`[LibraryItemController] Failed to stream remote file "${filePath}": ${streamErr.message}`)
+      return res.sendStatus(500)
+    }
+  }
+
+  if (attachment) {
+    return new Promise((resolve, reject) => res.download(filePath, filename, (error) => (error ? reject(error) : resolve())))
+  }
+  return new Promise((resolve, reject) => res.sendFile(filePath, (error) => (error ? reject(error) : resolve())))
+}
+
+/**
  * Enforce per-item access for batch item routes
  *
  * @param {RequestWithUser} req
@@ -177,50 +263,21 @@ class LibraryItemController {
     Logger.info(`[LibraryItemController] User "${req.user.username}" requested download for item "${itemTitle}" at "${libraryItemPath}"`)
 
     try {
-      if (StorageManager.isGcsPath(libraryItemPath) && (req.libraryItem.isFile || req.libraryItem.libraryFiles?.length === 1)) {
-        const targetFile = req.libraryItem.libraryFiles?.[0]
+      const isRemoteSingleFile = StorageManager.isRemotePath(libraryItemPath) && (req.libraryItem.isFile || req.libraryItem.libraryFiles?.length === 1)
+      if (req.libraryItem.isFile || isRemoteSingleFile) {
+        const targetFile = isRemoteSingleFile ? req.libraryItem.libraryFiles?.[0] : null
         const filePath = targetFile?.metadata?.path || libraryItemPath
         const filename = targetFile?.metadata?.filename || req.libraryItem.relPath || Path.basename(filePath)
         const audioMimeType = getAudioMimeTypeFromExtname(Path.extname(filename))
-        try {
-          const signedUrl = await StorageManager.getSignedUrl(filePath, {
-            responseType: audioMimeType,
-            responseDisposition: `attachment; filename="${filename}"`
-          })
-          if (signedUrl) {
-            Logger.debug(`[LibraryItemController] Redirecting single-file item download to GCS signed URL`)
-            return res.redirect(signedUrl)
-          }
-        } catch (err) {
-          Logger.warn(`[LibraryItemController] Signed URL unavailable for download "${filePath}" (${err.message}), piping download...`)
-        }
-
-        try {
-          const gcsProvider = StorageManager.getProvider(filePath)
-          const file = gcsProvider.getFile(filePath)
-          const [metadata] = await file.getMetadata()
-          res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(filename)}"`)
-          if (audioMimeType) {
-            res.setHeader('Content-Type', audioMimeType)
-          }
-          res.setHeader('Content-Length', metadata.size)
-          const stream = file.createReadStream()
-          req.on('close', () => stream.destroy())
-          return stream.pipe(res)
-        } catch (dlErr) {
-          Logger.error(`[LibraryItemController] Failed to pipe GCS download "${filePath}": ${dlErr.message}`)
-          return res.sendStatus(500)
-        }
-      }
-
-      // If library item is a single file in root dir then no need to zip
-      if (req.libraryItem.isFile) {
-        // Express does not set the correct mimetype for m4b files so use our defined mimetypes if available
-        const audioMimeType = getAudioMimeTypeFromExtname(Path.extname(libraryItemPath))
-        if (audioMimeType) {
+        if (audioMimeType && !isRemoteSingleFile) {
           res.setHeader('Content-Type', audioMimeType)
         }
-        await new Promise((resolve, reject) => res.download(libraryItemPath, req.libraryItem.relPath, (error) => (error ? reject(error) : resolve())))
+        await sendStorageFile(req, res, filePath, {
+          filename,
+          contentType: audioMimeType,
+          attachment: true,
+          signedUrlOptions: { responseType: audioMimeType }
+        })
       } else {
         const filename = `${itemTitle}.zip`
         await zipHelpers.zipDirectoryPipe(libraryItemPath, filename, res)
@@ -452,14 +509,7 @@ class LibraryItemController {
         return res.sendStatus(404)
       }
 
-      const StorageManager = require('../storage/StorageManager')
-      let remoteCoverUri = StorageManager.isRemotePath(coverPath) ? coverPath : null
-      if (!remoteCoverUri && StorageManager.isGcsEnabled) {
-        const resolved = StorageManager.resolveMetadataPaths(coverPath)
-        if (resolved && (await StorageManager.pathExists(resolved.gcsUri).catch(() => false))) {
-          remoteCoverUri = resolved.gcsUri
-        }
-      }
+      const remoteCoverUri = await StorageManager.resolveRemoteUri(coverPath)
       if (remoteCoverUri) {
         try {
           const signedUrl = await StorageManager.getSignedUrl(remoteCoverUri, { expiryHours: 12 })
@@ -1058,63 +1108,20 @@ class LibraryItemController {
 
     // Express does not set the correct mimetype for m4b files so use our defined mimetypes if available
     const audioMimeType = getAudioMimeTypeFromExtname(Path.extname(libraryFile.metadata.path))
-    if (audioMimeType) {
+    if (audioMimeType && !StorageManager.isRemotePath(libraryFile.metadata.path)) {
       res.setHeader('Content-Type', audioMimeType)
     }
 
-    const StorageManager = require('../storage/StorageManager')
-    if (StorageManager.isGcsPath(libraryFile.metadata.path)) {
-      try {
-        const signedUrl = await StorageManager.getSignedUrl(libraryFile.metadata.path, {
-          contentType: audioMimeType
-        })
-        if (signedUrl) {
-          Logger.debug(`[LibraryItemController] Redirecting library file to GCS signed URL`)
-          return res.redirect(signedUrl)
-        }
-      } catch (err) {
-        Logger.warn(`[LibraryItemController] Signed URL unavailable for "${libraryFile.metadata.path}" (${err.message}), streaming directly...`)
-      }
-
-      try {
-        const gcsProvider = StorageManager.getProvider(libraryFile.metadata.path)
-        const file = gcsProvider.getFile(libraryFile.metadata.path)
-        const [metadata] = await file.getMetadata()
-        const fileSize = Number(metadata.size)
-
-        const range = req.headers.range
-        if (range) {
-          const parts = range.replace(/bytes=/, '').split('-')
-          const start = parseInt(parts[0], 10)
-          const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1
-          const chunksize = end - start + 1
-
-          res.writeHead(206, {
-            'Content-Range': `bytes ${start}-${end}/${fileSize}`,
-            'Accept-Ranges': 'bytes',
-            'Content-Length': chunksize,
-            'Content-Type': audioMimeType || 'application/octet-stream'
-          })
-          const stream = file.createReadStream({ start, end })
-          req.on('close', () => stream.destroy())
-          return stream.pipe(res)
-        } else {
-          res.writeHead(200, {
-            'Content-Length': fileSize,
-            'Accept-Ranges': 'bytes',
-            'Content-Type': audioMimeType || 'application/octet-stream'
-          })
-          const stream = file.createReadStream()
-          req.on('close', () => stream.destroy())
-          return stream.pipe(res)
-        }
-      } catch (streamErr) {
-        Logger.error(`[LibraryItemController] Failed to stream GCS file "${libraryFile.metadata.path}": ${streamErr.message}`)
-        return res.sendStatus(500)
-      }
+    try {
+      await sendStorageFile(req, res, libraryFile.metadata.path, {
+        contentType: audioMimeType,
+        supportRange: true,
+        signedUrlOptions: { contentType: audioMimeType }
+      })
+    } catch (error) {
+      Logger.error(`[LibraryItemController] Failed to send library file "${libraryFile.metadata.path}"`, error)
+      LibraryItemController.handleDownloadError(error, res)
     }
-
-    res.sendFile(libraryFile.metadata.path)
   }
 
   /**
@@ -1212,45 +1219,19 @@ class LibraryItemController {
       if (isAppleMobileBrowser && audioMimeType === AudioMimeType.M4B) {
         audioMimeType = 'audio/m4b'
       }
-      res.setHeader('Content-Type', audioMimeType)
-    }
-
-    const StorageManager = require('../storage/StorageManager')
-    if (StorageManager.isGcsPath(libraryFile.metadata.path)) {
-      const filename = libraryFile.metadata.filename || Path.basename(libraryFile.metadata.path)
-      try {
-        const signedUrl = await StorageManager.getSignedUrl(libraryFile.metadata.path, {
-          contentType: audioMimeType,
-          responseDisposition: `attachment; filename="${filename}"`
-        })
-        if (signedUrl) {
-          Logger.debug(`[LibraryItemController] Redirecting download to GCS signed URL`)
-          return res.redirect(signedUrl)
-        }
-      } catch (err) {
-        Logger.warn(`[LibraryItemController] Signed URL unavailable for download "${libraryFile.metadata.path}" (${err.message}), piping download...`)
-      }
-
-      try {
-        const gcsProvider = StorageManager.getProvider(libraryFile.metadata.path)
-        const file = gcsProvider.getFile(libraryFile.metadata.path)
-        const [metadata] = await file.getMetadata()
-        res.setHeader('Content-Disposition', `attachment; filename="${encodeURIComponent(filename)}"`)
-        if (audioMimeType) {
-          res.setHeader('Content-Type', audioMimeType)
-        }
-        res.setHeader('Content-Length', metadata.size)
-        const stream = file.createReadStream()
-        req.on('close', () => stream.destroy())
-        return stream.pipe(res)
-      } catch (dlErr) {
-        Logger.error(`[LibraryItemController] Failed to pipe GCS download "${libraryFile.metadata.path}": ${dlErr.message}`)
-        return res.sendStatus(500)
+      if (!StorageManager.isRemotePath(libraryFile.metadata.path)) {
+        res.setHeader('Content-Type', audioMimeType)
       }
     }
 
+    const filename = libraryFile.metadata.filename || Path.basename(libraryFile.metadata.path)
     try {
-      await new Promise((resolve, reject) => res.download(libraryFile.metadata.path, libraryFile.metadata.filename, (error) => (error ? reject(error) : resolve())))
+      await sendStorageFile(req, res, libraryFile.metadata.path, {
+        filename,
+        contentType: audioMimeType,
+        attachment: true,
+        signedUrlOptions: { contentType: audioMimeType }
+      })
       Logger.info(`[LibraryItemController] Downloaded file "${libraryFile.metadata.path}"`)
     } catch (error) {
       Logger.error(`[LibraryItemController] Failed to download file "${libraryFile.metadata.path}"`, error)
@@ -1293,34 +1274,8 @@ class LibraryItemController {
       return res.status(204).header({ 'X-Accel-Redirect': encodedURI }).send()
     }
 
-    const StorageManager = require('../storage/StorageManager')
-    if (StorageManager.isGcsPath(ebookFilePath)) {
-      try {
-        const signedUrl = await StorageManager.getSignedUrl(ebookFilePath)
-        if (signedUrl) {
-          Logger.debug(`[LibraryItemController] Redirecting ebook file to GCS signed URL`)
-          return res.redirect(signedUrl)
-        }
-      } catch (err) {
-        Logger.warn(`[LibraryItemController] Signed URL unavailable for ebook "${ebookFilePath}" (${err.message}), streaming directly...`)
-      }
-
-      try {
-        const gcsProvider = StorageManager.getProvider(ebookFilePath)
-        const file = gcsProvider.getFile(ebookFilePath)
-        const [metadata] = await file.getMetadata()
-        res.setHeader('Content-Length', metadata.size)
-        const stream = file.createReadStream()
-        req.on('close', () => stream.destroy())
-        return stream.pipe(res)
-      } catch (streamErr) {
-        Logger.error(`[LibraryItemController] Failed to stream GCS ebook "${ebookFilePath}": ${streamErr.message}`)
-        return res.sendStatus(500)
-      }
-    }
-
     try {
-      await new Promise((resolve, reject) => res.sendFile(ebookFilePath, (error) => (error ? reject(error) : resolve())))
+      await sendStorageFile(req, res, ebookFilePath)
       Logger.info(`[LibraryItemController] Downloaded ebook file "${ebookFilePath}"`)
     } catch (error) {
       Logger.error(`[LibraryItemController] Failed to download ebook file "${ebookFilePath}"`, error)

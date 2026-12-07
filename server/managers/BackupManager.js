@@ -450,28 +450,22 @@ class BackupManager {
    */
   async syncGcsBackups() {
     const StorageManager = require('../storage/StorageManager')
-    if (!StorageManager.isGcsEnabled || !StorageManager.gcsProvider) return
-
-    const resolvedDir = StorageManager.resolveMetadataPaths(this.backupPath)
-    if (!resolvedDir) return
 
     try {
-      const prefix = resolvedDir.key.endsWith('/') ? resolvedDir.key : `${resolvedDir.key}/`
-      const [gcsFiles] = await StorageManager.gcsProvider.getBucket().getFiles({ prefix })
+      const remoteFiles = await StorageManager.listRemoteMetadataFiles(this.backupPath)
+      if (!remoteFiles) return
 
-      const gcsFilenames = new Set()
-      for (const gcsFile of gcsFiles) {
-        if (!gcsFile.name.endsWith('.audiobookshelf')) continue
-        const filename = Path.posix.basename(gcsFile.name)
-        if (!filename) continue
-        gcsFilenames.add(filename)
+      const remoteFilenames = new Set()
+      for (const { filename, remoteUri } of remoteFiles) {
+        if (!filename.endsWith('.audiobookshelf')) continue
+        remoteFilenames.add(filename)
 
         const localPath = Path.join(this.backupPath, filename)
         const existsLocally = (await fs.pathExists(localPath)) && (await fs.stat(localPath).then((s) => s.size > 0).catch(() => false))
         if (!existsLocally) {
           await fs.ensureDir(this.backupPath)
-          await gcsFile.download({ destination: localPath })
-          Logger.debug(`[BackupManager] Downloaded backup from GCS: "${gcsFile.name}" -> "${localPath}"`)
+          await StorageManager.downloadFile(remoteUri, localPath)
+          Logger.debug(`[BackupManager] Downloaded backup from remote storage: "${remoteUri}" -> "${localPath}"`)
         }
 
         const alreadyLoaded = this.backups.some((b) => b.fullPath === localPath || b.filename === filename)
@@ -479,19 +473,19 @@ class BackupManager {
           const backup = await this.parseLocalBackupFile(localPath)
           if (backup && !this.backups.some((b) => b.id === backup.id)) {
             this.backups.push(backup)
-            Logger.debug(`[BackupManager] Loaded GCS backup "${backup.id}"`)
+            Logger.debug(`[BackupManager] Loaded remote backup "${backup.id}"`)
           }
         }
       }
 
-      // Remove backups from memory/local disk that were deleted from GCS by another instance
-      const removedBackups = this.backups.filter((b) => !gcsFilenames.has(b.filename))
+      // Remove backups from memory/local disk that were deleted from remote storage by another instance
+      const removedBackups = this.backups.filter((b) => !remoteFilenames.has(b.filename))
       for (const stale of removedBackups) {
         this.backups = this.backups.filter((b) => b.id !== stale.id)
         await fs.remove(stale.fullPath).catch(() => {})
       }
     } catch (error) {
-      Logger.error(`[BackupManager] Failed to sync backups from GCS: ${error.message}`)
+      Logger.error(`[BackupManager] Failed to sync backups from remote storage: ${error.message}`)
     }
   }
 

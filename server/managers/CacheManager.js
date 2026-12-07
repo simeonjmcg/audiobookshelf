@@ -52,18 +52,16 @@ class CacheManager {
     const cachePath = Path.join(this.CoverCachePath, `${libraryItemId}_${width}${height ? `x${height}` : ''}`) + '.' + format
     const StorageManager = require('../storage/StorageManager')
 
-    // If GCS is enabled and this resized cover is already cached in GCS, redirect to a presigned URL
-    if (StorageManager.isGcsEnabled) {
-      const resolved = StorageManager.resolveMetadataPaths(cachePath)
-      if (resolved && (await StorageManager.pathExists(resolved.gcsUri).catch(() => false))) {
-        try {
-          const signedUrl = await StorageManager.getSignedUrl(resolved.gcsUri, { expiryHours: 12 })
-          if (signedUrl) {
-            return res.redirect(302, signedUrl)
-          }
-        } catch (err) {
-          Logger.warn(`[CacheManager] Failed to sign cached cover URL "${resolved.gcsUri}": ${err.message}`)
+    // If this resized cover is already cached in remote storage, redirect to a presigned URL
+    const remoteCacheUri = await StorageManager.resolveRemoteUri(cachePath)
+    if (remoteCacheUri) {
+      try {
+        const signedUrl = await StorageManager.getSignedUrl(remoteCacheUri, { expiryHours: 12 })
+        if (signedUrl) {
+          return res.redirect(302, signedUrl)
         }
+      } catch (err) {
+        Logger.warn(`[CacheManager] Failed to sign cached cover URL "${remoteCacheUri}": ${err.message}`)
       }
     }
 
@@ -99,12 +97,10 @@ class CacheManager {
     const writtenFile = await resizeImage(localCoverPath, cachePath, width, height)
     if (!writtenFile) return res.sendStatus(500)
 
-    // Persist resized thumbnail to GCS so future requests (across replicas/restarts) can redirect to presigned URL
-    if (StorageManager.isGcsEnabled) {
-      await StorageManager.uploadFile(writtenFile).catch((err) => {
-        Logger.warn(`[CacheManager] Failed to upload cached cover to GCS: ${err.message}`)
-      })
-    }
+    // Persist resized thumbnail to remote storage if enabled (no-op for local-only storage)
+    await StorageManager.uploadFile(writtenFile).catch((err) => {
+      Logger.warn(`[CacheManager] Failed to upload cached cover to remote storage: ${err.message}`)
+    })
 
     if (global.XAccel) {
       const encodedURI = encodeUriPath(global.XAccel + writtenFile)
@@ -135,19 +131,7 @@ class CacheManager {
     }, [])
 
     const StorageManager = require('../storage/StorageManager')
-    if (StorageManager.isGcsEnabled && StorageManager.gcsProvider) {
-      const resolvedDir = StorageManager.resolveMetadataPaths(cachePath)
-      if (resolvedDir) {
-        const prefix = `${resolvedDir.key.replace(/\/+$/, '')}/${entityId}`
-        promises.push(
-          StorageManager.gcsProvider
-            .getBucket()
-            .getFiles({ prefix })
-            .then(([files]) => Promise.all(files.map((f) => f.delete({ ignoreNotFound: true }).catch(() => {}))))
-            .catch((err) => Logger.warn(`[CacheManager] Failed to purge GCS cache for "${prefix}": ${err.message}`))
-        )
-      }
-    }
+    promises.push(StorageManager.deleteRemoteMetadataPrefix(cachePath, entityId))
 
     return Promise.all(promises)
   }

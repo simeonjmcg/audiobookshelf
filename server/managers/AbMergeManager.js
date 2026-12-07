@@ -73,7 +73,7 @@ class AbMergeManager {
       inos: libraryItem.media.includedAudioFiles.map((f) => f.ino),
       tempFilepath,
       targetFilename,
-      targetFilepath: StorageManager.isGcsPath(libraryItemDir) ? StorageManager.join(libraryItemDir, targetFilename) : Path.join(libraryItemDir, targetFilename),
+      targetFilepath: StorageManager.isRemotePath(libraryItemDir) ? StorageManager.join(libraryItemDir, targetFilename) : Path.join(libraryItemDir, targetFilename),
       itemCachePath,
       ffmetadataObject: ffmpegHelpers.getFFMetadataObject(libraryItem, 1),
       chapters: libraryItem.media.chapters?.map((c) => ({ ...c })),
@@ -203,7 +203,7 @@ class AbMergeManager {
       return
     }
 
-    const isTargetGcs = StorageManager.isGcsPath(task.data.libraryItemDir)
+    const isTargetRemote = StorageManager.isRemotePath(task.data.libraryItemDir)
 
     // Move library item tracks to cache
     for (const [index, trackPath] of task.data.originalTrackPaths.entries()) {
@@ -218,14 +218,14 @@ class AbMergeManager {
       }
 
       Logger.debug(`[AbMergeManager] Backing up original track "${trackPath}" to ${moveToPath}`)
-      if (isTargetGcs || StorageManager.isGcsPath(trackPath)) {
+      if (isTargetRemote || StorageManager.isRemotePath(trackPath)) {
         try {
-          await StorageManager.getProvider(trackPath).getFile(trackPath).download({ destination: moveToPath })
+          await StorageManager.downloadFile(trackPath, moveToPath)
           if (index > 0) {
             await StorageManager.delete(trackPath)
           }
         } catch (err) {
-          Logger.error(`[AbMergeManager] Failed to backup GCS track "${trackPath}" to "${moveToPath}"`, err)
+          Logger.error(`[AbMergeManager] Failed to backup remote track "${trackPath}" to "${moveToPath}"`, err)
         }
       } else if (index === 0) {
         // copy the first track to the cache directory
@@ -243,15 +243,11 @@ class AbMergeManager {
     // Move m4b to target, preserving the original track's permissions
     Logger.debug(`[AbMergeManager] Moving m4b from ${task.data.tempFilepath} to ${task.data.targetFilepath}`)
     try {
-      if (isTargetGcs) {
-        const gcsProvider = StorageManager.getProvider(task.data.targetFilepath)
-        const parsed = gcsProvider.parsePath(task.data.targetFilepath)
-        await gcsProvider.getBucket(parsed.bucketName).upload(task.data.tempFilepath, {
-          destination: parsed.key
-        })
+      if (isTargetRemote) {
+        await StorageManager.uploadFile(task.data.tempFilepath, task.data.targetFilepath)
         if (task.data.originalTrackPaths[0] && task.data.originalTrackPaths[0] !== task.data.targetFilepath) {
           await StorageManager.delete(task.data.originalTrackPaths[0]).catch((err) => {
-            Logger.warn(`[AbMergeManager] Failed to delete original GCS track "${task.data.originalTrackPaths[0]}": ${err.message}`)
+            Logger.warn(`[AbMergeManager] Failed to delete original remote track "${task.data.originalTrackPaths[0]}": ${err.message}`)
           })
         }
         await fs.remove(task.data.tempFilepath)

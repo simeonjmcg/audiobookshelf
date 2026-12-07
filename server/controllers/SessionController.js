@@ -332,13 +332,13 @@ class SessionController {
     }
 
     const StorageManager = require('../storage/StorageManager')
-    if (StorageManager.isGcsPath(audioTrack.metadata.path)) {
+    if (StorageManager.isRemotePath(audioTrack.metadata.path)) {
       try {
         const signedUrl = await StorageManager.getSignedUrl(audioTrack.metadata.path, {
           contentType: audioMimeType
         })
         if (signedUrl) {
-          Logger.debug(`[SessionController] Redirecting track ${audioTrack.index} to GCS signed URL`)
+          Logger.debug(`[SessionController] Redirecting track ${audioTrack.index} to signed URL`)
           return res.redirect(signedUrl)
         }
       } catch (err) {
@@ -346,13 +346,11 @@ class SessionController {
       }
 
       try {
-        const gcsProvider = StorageManager.getProvider(audioTrack.metadata.path)
-        const file = gcsProvider.getFile(audioTrack.metadata.path)
-        const [metadata] = await file.getMetadata()
-        const fileSize = Number(metadata.size)
+        const stat = await StorageManager.stat(audioTrack.metadata.path)
+        const fileSize = Number(stat?.size || 0)
 
         const range = req.headers.range
-        if (range) {
+        if (range && fileSize > 0) {
           const parts = range.replace(/bytes=/, '').split('-')
           const start = parseInt(parts[0], 10)
           const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1
@@ -364,7 +362,7 @@ class SessionController {
             'Content-Length': chunksize,
             'Content-Type': audioMimeType || 'application/octet-stream'
           })
-          const stream = file.createReadStream({ start, end })
+          const stream = StorageManager.createReadStream(audioTrack.metadata.path, { start, end })
           req.on('close', () => stream.destroy())
           return stream.pipe(res)
         } else {
@@ -373,12 +371,12 @@ class SessionController {
             'Accept-Ranges': 'bytes',
             'Content-Type': audioMimeType || 'application/octet-stream'
           })
-          const stream = file.createReadStream()
+          const stream = StorageManager.createReadStream(audioTrack.metadata.path)
           req.on('close', () => stream.destroy())
           return stream.pipe(res)
         }
       } catch (streamErr) {
-        Logger.error(`[SessionController] Failed to stream GCS file "${audioTrack.metadata.path}": ${streamErr.message}`)
+        Logger.error(`[SessionController] Failed to stream remote file "${audioTrack.metadata.path}": ${streamErr.message}`)
         return res.sendStatus(500)
       }
     }

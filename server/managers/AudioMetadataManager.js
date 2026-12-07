@@ -154,7 +154,7 @@ class AudioMetadataMangaer {
 
     // Ensure target audio files are writable
     for (const af of task.data.audioFiles) {
-      if (StorageManager.isGcsPath(af.path)) continue
+      if (StorageManager.isRemotePath(af.path)) continue
       try {
         await fs.access(af.path, fs.constants.W_OK)
       } catch (err) {
@@ -208,7 +208,7 @@ class AudioMetadataMangaer {
     let cummulativeProgress = 0
     for (const af of task.data.audioFiles) {
       const audioFileRelativeDuration = af.duration / task.data.duration
-      const isGcsAudio = StorageManager.isGcsPath(af.path)
+      const isRemoteAudio = StorageManager.isRemotePath(af.path)
       SocketAuthority.adminEmitter('track_started', {
         libraryItemId: task.data.libraryItemId,
         ino: af.ino
@@ -219,8 +219,8 @@ class AudioMetadataMangaer {
       if (task.data.options.backupFiles) {
         try {
           backupFilePath = Path.join(task.data.itemCachePath, af.filename)
-          if (isGcsAudio) {
-            await StorageManager.getProvider(af.path).getFile(af.path).download({ destination: backupFilePath })
+          if (isRemoteAudio) {
+            await StorageManager.downloadFile(af.path, backupFilePath)
           } else {
             await fs.copy(af.path, backupFilePath)
           }
@@ -241,12 +241,12 @@ class AudioMetadataMangaer {
       let stagedAudioPath = null
       try {
         let targetAudioPath = af.path
-        if (isGcsAudio) {
+        if (isRemoteAudio) {
           stagedAudioPath = Path.join(task.data.itemCachePath, `embed-${Date.now()}-${af.filename}`)
           if (backupFilePath && (await fs.pathExists(backupFilePath))) {
             await fs.copy(backupFilePath, stagedAudioPath)
           } else {
-            await StorageManager.getProvider(af.path).getFile(af.path).download({ destination: stagedAudioPath })
+            await StorageManager.downloadFile(af.path, stagedAudioPath)
           }
           targetAudioPath = stagedAudioPath
         }
@@ -256,12 +256,8 @@ class AudioMetadataMangaer {
           SocketAuthority.adminEmitter('track_progress', { libraryItemId: task.data.libraryItemId, ino: af.ino, progress })
         })
 
-        if (isGcsAudio) {
-          const gcsProvider = StorageManager.getProvider(af.path)
-          const parsed = gcsProvider.parsePath(af.path)
-          await gcsProvider.getBucket(parsed.bucketName).upload(stagedAudioPath, {
-            destination: parsed.key
-          })
+        if (isRemoteAudio) {
+          await StorageManager.uploadFile(stagedAudioPath, af.path)
         }
         Logger.info(`[AudioMetadataManager] Successfully tagged audio file "${af.path}"`)
       } catch (err) {
