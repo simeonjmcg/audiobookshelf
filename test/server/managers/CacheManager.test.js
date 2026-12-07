@@ -25,25 +25,29 @@ describe('CacheManager', () => {
   })
 
   describe('handleCoverCache', () => {
-    it('redirects to presigned URL on GCS cover cache hit', async () => {
-      sinon.stub(StorageManager, 'isGcsEnabled').get(() => true)
-      sinon.stub(StorageManager, 'resolveMetadataPaths').returns({
-        gcsUri: `gcs://bucket/metadata/cache/covers/${validItemId}_400.webp`,
-        localPath: `/metadata/cache/covers/${validItemId}_400.webp`,
-        key: `metadata/cache/covers/${validItemId}_400.webp`
-      })
-      sinon.stub(StorageManager, 'pathExists').resolves(true)
-      sinon.stub(StorageManager, 'getSignedUrl').resolves('https://signed.example.com/400.webp')
+    it('streams pre-resized cover hydrated from GCS via ensureLocalMetadata without calling resizeImage', async () => {
+      const cachedPath = Path.join('/metadata/cache/covers', `${validItemId}_400.webp`)
+      const ensureStub = sinon.stub(StorageManager, 'ensureLocalMetadata').resolves(cachedPath)
+      const resizeSpy = sinon.spy(ffmpegHelpers, 'resizeImage')
 
-      const fakeRes = { redirect: sinon.spy(), type: sinon.spy(), sendStatus: sinon.spy() }
+      const fakeReadStream = new PassThrough()
+      sinon.stub(fs, 'createReadStream').returns(fakeReadStream)
+
+      const fakeRes = new PassThrough()
+      fakeRes.type = sinon.spy()
+      fakeRes.sendStatus = sinon.spy()
+
       await CacheManager.handleCoverCache(fakeRes, validItemId, { width: 400, format: 'webp' })
 
-      expect(fakeRes.redirect.calledOnceWithExactly(302, 'https://signed.example.com/400.webp')).to.be.true
+      expect(ensureStub.calledOnceWithExactly(cachedPath)).to.be.true
+      expect(resizeSpy.called).to.be.false
+      expect(fakeRes.type.calledOnceWithExactly('image/webp')).to.be.true
+      expect(fs.createReadStream.calledOnceWithExactly(cachedPath)).to.be.true
     })
 
     it('streams local cached cover when GCS is disabled', async () => {
-      sinon.stub(StorageManager, 'isGcsEnabled').get(() => false)
-      sinon.stub(fs, 'pathExists').resolves(true)
+      const cachedPath = Path.join('/metadata/cache/covers', `${validItemId}_400.webp`)
+      sinon.stub(StorageManager, 'ensureLocalMetadata').resolves(cachedPath)
 
       const fakeReadStream = new PassThrough()
       sinon.stub(fs, 'createReadStream').returns(fakeReadStream)
@@ -55,18 +59,11 @@ describe('CacheManager', () => {
       await CacheManager.handleCoverCache(fakeRes, validItemId, { width: 400, format: 'webp' })
 
       expect(fakeRes.type.calledOnceWithExactly('image/webp')).to.be.true
-      expect(fs.createReadStream.calledOnceWithExactly(Path.join('/metadata/cache/covers', `${validItemId}_400.webp`))).to.be.true
+      expect(fs.createReadStream.calledOnceWithExactly(cachedPath)).to.be.true
     })
 
-    it('uploads resized cover to GCS on cache miss when GCS is enabled', async () => {
-      sinon.stub(StorageManager, 'isGcsEnabled').get(() => true)
-      sinon.stub(StorageManager, 'resolveMetadataPaths').returns({
-        gcsUri: `gcs://bucket/metadata/cache/covers/${validItemId}_400.webp`,
-        localPath: `/metadata/cache/covers/${validItemId}_400.webp`,
-        key: `metadata/cache/covers/${validItemId}_400.webp`
-      })
-      sinon.stub(StorageManager, 'pathExists').resolves(false)
-      sinon.stub(fs, 'pathExists').resolves(false)
+    it('uploads resized cover to remote storage on full cache miss', async () => {
+      sinon.stub(StorageManager, 'ensureLocalMetadata').resolves(null)
 
       Database.libraryItemModel = { getCoverPath: sinon.stub().resolves('gcs://bucket/books/cover.jpg') }
       sinon.stub(CoverManager, 'getLocalCoverPath').resolves('/metadata/items/1/cover.jpg')

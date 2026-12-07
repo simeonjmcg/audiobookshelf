@@ -49,33 +49,21 @@ class CacheManager {
       return res.sendStatus(400)
     }
 
+    res.type(`image/${format}`)
+
     const cachePath = Path.join(this.CoverCachePath, `${libraryItemId}_${width}${height ? `x${height}` : ''}`) + '.' + format
     const StorageManager = require('../storage/StorageManager')
 
-    // If this resized cover is already cached in remote storage, redirect to a presigned URL
-    const remoteCacheUri = await StorageManager.resolveRemoteUri(cachePath)
-    if (remoteCacheUri) {
-      try {
-        const signedUrl = await StorageManager.getSignedUrl(remoteCacheUri, { expiryHours: 12 })
-        if (signedUrl) {
-          return res.redirect(302, signedUrl)
-        }
-      } catch (err) {
-        Logger.warn(`[CacheManager] Failed to sign cached cover URL "${remoteCacheUri}": ${err.message}`)
-      }
-    }
-
-    res.type(`image/${format}`)
-
-    // Local cache exists
-    if (await fs.pathExists(cachePath)) {
+    // Tier 1 (local cache) -> Tier 2 (pre-resized thumbnail in remote metadata cache)
+    const cachedCoverPath = await StorageManager.ensureLocalMetadata(cachePath)
+    if (cachedCoverPath) {
       if (global.XAccel) {
-        const encodedURI = encodeUriPath(global.XAccel + cachePath)
+        const encodedURI = encodeUriPath(global.XAccel + cachedCoverPath)
         Logger.debug(`Use X-Accel to serve static file ${encodedURI}`)
         return res.status(204).header({ 'X-Accel-Redirect': encodedURI }).send()
       }
 
-      const r = fs.createReadStream(cachePath)
+      const r = fs.createReadStream(cachedCoverPath)
       const ps = new stream.PassThrough()
       stream.pipeline(r, ps, (err) => {
         if (err) {

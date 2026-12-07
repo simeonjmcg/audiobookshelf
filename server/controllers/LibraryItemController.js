@@ -509,18 +509,6 @@ class LibraryItemController {
         return res.sendStatus(404)
       }
 
-      const remoteCoverUri = await StorageManager.resolveRemoteUri(coverPath)
-      if (remoteCoverUri) {
-        try {
-          const signedUrl = await StorageManager.getSignedUrl(remoteCoverUri, { expiryHours: 12 })
-          if (signedUrl) {
-            return res.redirect(302, signedUrl)
-          }
-        } catch (err) {
-          Logger.warn(`[LibraryItemController] Failed to sign cover URL "${remoteCoverUri}": ${err.message}`)
-        }
-      }
-
       const CoverManager = require('../managers/CoverManager')
       const localCoverPath = await CoverManager.getLocalCoverPath(libraryItemId, coverPath)
       if (!localCoverPath) {
