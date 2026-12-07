@@ -65,7 +65,9 @@ describe('CacheManager', () => {
     it('uploads resized cover to remote storage on full cache miss', async () => {
       sinon.stub(StorageManager, 'ensureLocalMetadata').resolves(null)
 
-      Database.libraryItemModel = { getCoverPath: sinon.stub().resolves('gcs://bucket/books/cover.jpg') }
+      sinon.stub(Database, 'libraryItemModel').get(() => ({
+        getCoverPath: sinon.stub().resolves('gcs://bucket/books/cover.jpg')
+      }))
       sinon.stub(CoverManager, 'getLocalCoverPath').resolves('/metadata/items/1/cover.jpg')
 
       const writtenPath = `/metadata/cache/covers/${validItemId}_400.webp`
